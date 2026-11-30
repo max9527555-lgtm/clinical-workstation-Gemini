@@ -1,0 +1,37 @@
+{
+  "startupMs": 153.9341,
+  "unlockMs": 134.46950000000004,
+  "messages": [
+    {
+      "modules": [
+        "orders"
+      ],
+      "medicineBytes": 0
+    },
+    {
+      "modules": [
+        "emergency",
+        "orders",
+        "drugs",
+        "templates",
+        "documents"
+      ],
+      "medicineBytes": 1563000
+    },
+    {
+      "modules": [
+        "emergency",
+        "orders",
+        "drugs",
+        "templates",
+        "documents"
+      ],
+      "medicineBytes": 0
+    }
+  ],
+  "paginationSearchCalls": 0,
+  "paginationMs": 3.900000002235174,
+  "excelInitiallyLoaded": false,
+  "excelStartupRequested": false,
+  "timestamp": "2026-11-22T13:45:38.625Z"
+}

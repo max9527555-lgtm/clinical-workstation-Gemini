@@ -1,0 +1,15 @@
+{
+  "version": "2.1.0",
+  "artifacts": [
+    {
+      "file": "offline/临床工作站.html",
+      "bytes": 2913021,
+      "sha256": "0b3bcd4623dc6f012a5449c1dbe5a30bcee69ec3fdb9859416bba998f1890654"
+    },
+    {
+      "file": "offline/临床资料.clinicalpack",
+      "bytes": 91333967,
+      "sha256": "10ffbb7d2304d46f7d74942ded5fafca6cbd34c797a5df0104f9301b712559d7"
+    }
+  ]
+}
