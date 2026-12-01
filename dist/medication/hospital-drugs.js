@@ -1,18 +1,24 @@
 /* Hospital medicine: upstream DrugCore/DrugCrypto, original encrypted seed, station UI. */
 (function(g){
 'use strict';
-const C=DrugCore,$=id=>document.getElementById(id),PAGE=18;
+const C=DrugCore,$=id=>document.getElementById(id),PAGE=18,SEED_URL='medication/seed.js?v=20261201-r3',PINYIN_URL='vendor/pinyin-pro.js';
 const database='ClinicalWorkstation-medication-v1:'+new URL('./',location.href).pathname;
-let databasePromise,storage=null,storageWarning='',payload=null,key=null,envelope=null,index=[],records=[],revision=0,generation=0,failure='',excelPromise,searchSignature=null;
+let databasePromise,storage=null,storageWarning='',payload=null,key=null,envelope=null,index=[],records=[],recordMap=new Map(),revision=0,generation=0,failure='',excelPromise,depsPromise,searchSignature=null;
 let selected=new Set(),query='',category='',form='',page=0,filtered=[],candidate=null,importSequence=0,saving=false;
 function element(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e;}
 function message(text){if($('drugStatus'))$('drugStatus').textContent=text;}
+function loadScript(src){return new Promise((resolve,reject)=>{const s=element('script');s.src=src;s.onload=()=>{s.remove();resolve();};s.onerror=()=>{s.remove();reject(Error('无法加载药品组件，请检查网络或保留完整离线文件后重试'));};document.head.append(s);});}
+function loadDeps(){if(g.HospitalMedicineSeed&&g.pinyinPro)return Promise.resolve();if(!depsPromise){const tasks=[];if(!g.pinyinPro)tasks.push(loadScript(PINYIN_URL));if(!g.HospitalMedicineSeed)tasks.push(loadScript(SEED_URL));depsPromise=Promise.all(tasks).then(()=>{if(!g.HospitalMedicineSeed||!g.pinyinPro)throw Error('药品组件加载不完整，请刷新后重试');}).catch(err=>{depsPromise=null;throw err;});}return depsPromise;}
+function preload(){loadDeps().catch(()=>{});}
 function openDatabase(){if(!databasePromise)databasePromise=new Promise((resolve,reject)=>{let r,settled=false;const timer=setTimeout(()=>fail(Error('浏览器未及时允许保存药品更新')),4000);function fail(error){if(settled)return;settled=true;clearTimeout(timer);reject(error);}try{r=indexedDB.open(database,1);}catch(error){fail(error);return;}r.onupgradeneeded=()=>{if(settled){r.transaction.abort();return;}r.result.createObjectStore('vault',{keyPath:'id'});};r.onsuccess=()=>{if(settled){r.result.close();return;}settled=true;clearTimeout(timer);r.result.onversionchange=()=>{r.result.close();databasePromise=null;storage=null;};resolve(r.result);};r.onerror=()=>fail(r.error);r.onblocked=()=>fail(Error('请关闭其他工作站窗口后重新解锁'));}).catch(error=>{databasePromise=null;throw error;});return databasePromise;}
 function validateEnvelope(value){if(!value||typeof value.salt!=='string'||typeof value.iv!=='string'||typeof value.cipher!=='string'||value.salt!==g.HospitalMedicineSeed.salt||value.iterations!==g.HospitalMedicineSeed.iterations)throw Error('药品加密资料格式或参数不正确');return value;}
 function loadExcel(){if(g.XLSX)return Promise.resolve();if(!excelPromise)excelPromise=new Promise((resolve,reject)=>{const script=element('script'),embedded=$('hospitalExcelSource');function fail(){excelPromise=null;script.remove();reject(Error('Excel组件无法读取，请保留完整离线文件或联网准备网页缓存后重试'));}if(embedded){try{script.textContent=JSON.parse(embedded.textContent);document.head.append(script);script.remove();if(!g.XLSX)throw Error('Excel组件不完整');resolve();}catch(error){fail();}}else{script.src='vendor/xlsx.full.min.js';script.onload=()=>{script.remove();g.XLSX?resolve():fail();};script.onerror=fail;document.head.append(script);}}).catch(error=>{excelPromise=null;throw error;});return excelPromise;}
 async function unlock(password){
  const token=++generation;let saved;failure='';try{
+ if(!g.crypto||!g.crypto.subtle)throw Error('当前访问地址未启用安全加密环境（需 HTTPS、localhost 或本地文件），无法解锁药品密文。');
  storageWarning='';
+ await loadDeps();
+ if(token!==generation)throw Error('药品解锁已取消');
  try{storage=await openDatabase();saved=await K.req(storage.transaction('vault').objectStore('vault').get('current'));}
  catch(e){storage=null;storageWarning='当前浏览器无法保存药品更新。本次可查阅内嵌资料，请保留原始 Excel；需要保存时请允许浏览器本地存储。';}
  const source=validateEnvelope(saved||g.HospitalMedicineSeed),derived=await DrugCrypto.derive(password,source.salt,source.iterations);
@@ -23,9 +29,10 @@ async function unlock(password){
  return {drugs:payload.drugs.length,rules:payload.rules.length,persistent:!!storage};
  }catch(error){if(token===generation)failure=error.message;throw error;}
 }
-function lock(){generation++;importSequence++;key=null;payload=null;envelope=null;index=[];records=[];selected.clear();filtered=[];candidate=null;query='';category='';form='';page=0;revision++;failure='';searchSignature=null;const dialog=$('drugDataDialog');if(dialog){if(dialog.open)dialog.close();dialog.remove();}}
+function lock(){generation++;importSequence++;key=null;payload=null;envelope=null;index=[];records=[];recordMap.clear();selected.clear();filtered=[];candidate=null;query='';category='';form='';page=0;revision++;failure='';searchSignature=null;const dialog=$('drugDataDialog');if(dialog){if(dialog.open)dialog.close();dialog.remove();}}
 function rebuildRecords(){
  records=index.map(d=>({id:'hospital-drug-'+d.id,key:'hospital-drug:'+d.id,module:'drugs',moduleKey:'hospital-'+revision+'|drugs',version:'hospital-'+revision,title:d.fields['通用名'],category:d.fields['类别']||'',raw:d.fields,locator:{file:payload.meta.drugs.name,sheet:payload.meta.drugs.sheet||'首个工作表',excelRow:Number(d.id)+2},missingDetails:!['成分','性状','主要功效','适应病症','用法用量','不良反应','禁忌','药物相互作用'].some(k=>d.fields[k]),pinyin:d.pinyin.join(' '),initials:d.pinyin.join(' '),quickFields:['通用名','商品名','别名','拼音全拼','拼音首字母','关键词','主要功效','适应病症','规格','剂型'].map(k=>[k,d.fields[k]||'',['主要功效','适应病症'].includes(k)?60:30])}));
+ recordMap=new Map(records.map(r=>[r.key,r]));
 }
 function filters(id,field,label,value){const select=$(id);select.replaceChildren(new Option(label,''));for(const v of [...new Set(index.map(d=>d.fields[field]).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'zh-CN')))select.add(new Option(v,v));select.value=value;}
 function mount(host,initialQuery){
@@ -133,5 +140,5 @@ async function restoreBackup(backup){
 }
 function isSelected(recordKey){if(!payload||!String(recordKey||'').startsWith('hospital-drug:'))return false;return selected.has(Number(String(recordKey).slice('hospital-drug:'.length)));}
 function toggleSelected(recordKey){if(!payload||!String(recordKey||'').startsWith('hospital-drug:'))return {ok:false,selected:false,message:'药品资料未就绪'};const id=Number(String(recordKey).slice('hospital-drug:'.length));if(selected.has(id)){selected.delete(id);renderResults();review();return {ok:true,selected:false,count:selected.size};}if(selected.size>=5)return {ok:false,selected:false,message:'最多同时核对 5 种药品，请先移除一项。'};selected.add(id);renderResults();const hits=review();return {ok:true,selected:true,count:selected.size,hits};}
-g.HospitalDrugs={unlock,lock,mount,search,isSelected,toggleSelected,encryptedBackup,restoreBackup,record:id=>payload?records.find(r=>r.key===id):null,records:()=>payload?records:[],get ready(){return !!payload;},get revision(){return revision;},get stats(){return payload?{drugs:payload.drugs.length,rules:payload.rules.length,persistent:!!storage}:null;}};
+g.HospitalDrugs={unlock,lock,mount,search,preload,isSelected,toggleSelected,encryptedBackup,restoreBackup,record:id=>payload?recordMap.get(id)||null:null,records:()=>payload?records:[],get ready(){return !!payload;},get revision(){return revision;},get stats(){return payload?{drugs:payload.drugs.length,rules:payload.rules.length,persistent:!!storage}:null;}};
 })(window);

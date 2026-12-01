@@ -103,35 +103,43 @@ html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
 .shell{min-height:100vh;min-height:100dvh}
 .sidebar{overscroll-behavior:contain;padding-bottom:max(24px,env(safe-area-inset-bottom))}
 dialog{overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+dialog.dialog-fallback-open{position:fixed;inset:0;margin:auto;z-index:200;display:block;background:#fff;box-shadow:0 0 0 100vmax rgba(20,38,51,.42)}
 #reader{height:90vh;height:90dvh;max-height:90vh;max-height:90dvh}
 .document-scroll{-webkit-overflow-scrolling:touch}
 .topbar{height:64px;padding:0 36px;padding-top:env(safe-area-inset-top)}
 .topbar>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 main{padding:24px 36px 40px;max-width:1360px}
 .search-wrap{margin-bottom:24px}
-.welcome{margin-bottom:18px}
+.welcome{margin-bottom:18px;flex-wrap:wrap;gap:12px 16px}
+.welcome>div{min-width:0;flex:1 1 260px}
+.welcome>button,.welcome>.text-btn{flex-shrink:0;white-space:nowrap}
+.result-top>strong{min-width:0;overflow-wrap:break-word;overflow-wrap:anywhere}
+.result-top>span{flex-shrink:0;white-space:nowrap}
+.result,.medicine-card{content-visibility:auto;contain-intrinsic-size:auto 108px}
+.progress-msg,.reader-heading>p,.field pre,.field .text,.flow-card,.flow-step{overflow-wrap:break-word;overflow-wrap:anywhere}
 .emergency-hero{padding:22px 24px;margin-bottom:18px}
 .section-head{margin:20px 0 12px}
 .book{min-height:118px;padding:18px 20px}
 .panel{padding:20px;margin-bottom:16px}
-footer{padding:18px 36px max(18px,env(safe-area-inset-bottom))}
+footer{padding:18px 36px max(24px,calc(16px + env(safe-area-inset-bottom)))}
 #notice{bottom:max(24px,calc(16px + env(safe-area-inset-bottom)))}
 @media(max-width:1280px){
   main{padding:20px 24px 36px}
   .topbar{padding:0 24px}
-  footer{padding:16px 24px max(16px,env(safe-area-inset-bottom))}
+  footer{padding:16px 24px max(24px,calc(16px + env(safe-area-inset-bottom)))}
 }
 @media(max-width:720px){
   .topbar{height:58px;padding:0 12px;padding-top:env(safe-area-inset-top);gap:8px}
   .top-actions{gap:6px;flex-shrink:0}
   .lock-pill{padding:6px 10px;font-size:12px}
-  main{padding:16px 14px 28px}
+  main{padding:16px 14px 36px}
   .search-wrap{margin-bottom:18px}
   .search-wrap form{padding:4px 4px 4px 10px;gap:6px}
   .search-wrap input,select,textarea,dialog input{font-size:16px}
   .search-icon{font-size:22px}
   .search-wrap button#searchSubmit{font-size:13px;padding:8px 10px;min-height:40px}
-  .welcome{margin-bottom:14px}
+  .welcome{flex-direction:column;align-items:flex-start;gap:12px;margin-bottom:14px}
+  .welcome>div{flex:none;width:100%}
   h1{font-size:22px}
   .emergency-hero{padding:18px 16px;margin-bottom:14px}
   .emergency-hero h2{font-size:19px}
@@ -139,7 +147,7 @@ footer{padding:18px 36px max(18px,env(safe-area-inset-bottom))}
   #reader{width:calc(100% - 12px);height:94vh;height:94dvh;max-height:94vh;max-height:94dvh;border-radius:12px}
   .reader-bar{padding:10px 12px;gap:6px}
   .reader-bar button{padding:6px 9px;font-size:12px;min-height:38px}
-  footer{padding:16px 14px max(16px,env(safe-area-inset-bottom))}
+  footer{padding:16px 14px max(28px,calc(20px + env(safe-area-inset-bottom)))}
 }
 @media(max-width:359px){
   .book-grid{grid-template-columns:1fr}

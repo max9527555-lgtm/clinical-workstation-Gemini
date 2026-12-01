@@ -21,5 +21,8 @@
   }
   if (document.body) showNotice();
   else if (window.attachEvent) window.attachEvent('onload', showNotice);
-  else window.addEventListener('load', showNotice);
+  else {
+    document.addEventListener('DOMContentLoaded', showNotice);
+    window.addEventListener('load', showNotice);
+  }
 })();
