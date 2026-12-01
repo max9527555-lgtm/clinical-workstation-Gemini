@@ -6,7 +6,9 @@
 @media(max-width:480px){#drugDataDialog{padding:18px}.medicine-choice{padding:8px 14px}.medicine-card .result{padding:16px}.medicine-review-heading{gap:8px}.medicine-review-heading button{margin-left:auto}}
 
 /* === Preview UX & UI optimizations === */
-#drugManage{white-space:nowrap;flex-shrink:0}
+.medicine-header-actions{display:flex;flex-wrap:wrap;gap:8px;flex-shrink:0}
+#drugManage,#drugRuleManage{white-space:nowrap;flex-shrink:0}
+#drugDataDialog section.active-section{background:#f5fbf2;border-radius:10px;padding:14px 16px 16px;border:1px solid #b9dfb0}
 .medicine-selected>div{min-width:0;flex:1}
 .medicine-selected button{white-space:nowrap;flex-shrink:0;min-height:34px;padding:4px 10px}
 .medicine-review{top:24px;max-height:calc(100vh - 48px);max-height:calc(100dvh - 48px);overflow-y:auto;overscroll-behavior:contain}
@@ -14,6 +16,7 @@
 @media(max-width:900px){.medicine-review{max-height:none;overflow-y:visible}}
 @media(max-width:720px){
   .welcome{align-items:flex-start;gap:12px}
+  .medicine-header-actions{width:100%}
   .medicine-layout .filters{flex-direction:column;align-items:stretch;gap:10px}
   .medicine-layout .filters label{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px}
   .medicine-layout .filters select{flex:1;width:auto;min-width:0;max-width:none}
