@@ -1,5 +1,5 @@
 /* Versioned application shell only. Knowledge bodies live in IndexedDB, never duplicated here. */
-const SHELL='clinical-shell-gemini-20261208-hid3';
+const SHELL='clinical-shell-gemini-20261208-hid4';
 const ASSETS=['./','index.html','app.css','app.js','ie-guard.js','flowchart.js','hid-keyboard.js','hid-keyboard.css','db.js','chunks.js','portable.js','search-core.js','search-worker.js','manifest.webmanifest','icons/icon.svg?v=20261111-white-plus','icons/icon-192.png?v=20261111-white-plus','icons/icon-512.png?v=20261111-white-plus','data/manifest.json','medication/core.js','medication/crypto.js','medication/seed.js','medication/hospital-drugs.js','medication/hospital-drugs.css','vendor/pinyin-pro.js','vendor/xlsx.full.min.js'];
 self.addEventListener('install',e=>e.waitUntil((async()=>{const c=await caches.open(SHELL);await c.addAll(ASSETS);await self.skipWaiting();})()));
 self.addEventListener('activate',e=>e.waitUntil((async()=>{for(const k of await caches.keys())if(k.startsWith('clinical-shell-')&&k!==SHELL)await caches.delete(k);await self.clients.claim();})()));

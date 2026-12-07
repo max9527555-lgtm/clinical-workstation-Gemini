@@ -1,5 +1,5 @@
 'use strict';
-const SHELL='clinical-shell-gemini-20261208-hid3';
+const SHELL='clinical-shell-gemini-20261208-hid4';
 if(window.HTMLDialogElement&&!HTMLDialogElement.prototype.showModal){HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');this.classList.add('dialog-fallback-open');};HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');this.classList.remove('dialog-fallback-open');this.dispatchEvent(new Event('close'));};}
 const $=s=>document.querySelector(s),esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const names={emergency:'急症急救',orders:'临床医嘱',drugs:'本院药品',templates:'病历模板',documents:'医疗文书'};

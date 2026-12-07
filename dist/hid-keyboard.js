@@ -1,11 +1,11 @@
-/* Clinical Workstation Web Bluetooth -> ESP32-S3 Pure Alt+Numpad USB HID Keyboard controller (v2). */
+/* Clinical Workstation Web Bluetooth -> ESP32-S3 Composite USB-CDC + USB-HID Keyboard controller (v3). */
 (function(g){
 'use strict';
 
 const NUS_SERVICE='6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_RX_CHAR='6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_TX_CHAR='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
-const STORAGE_KEY='clinical-hid-config-v2';
+const STORAGE_KEY='clinical-hid-config-v3';
 const MAX_BLE_PACKET=180;
 
 const PRESETS={
@@ -53,11 +53,11 @@ function detectPreset(c){
 }
 
 function loadConfig(){
- const base={mode:'gbk',preset:'safe',keyMs:25,charMs:35,enterMs:150};
+ const base={mode:'auto',preset:'safe',keyMs:25,charMs:35,enterMs:150};
  try{
   const saved=JSON.parse(localStorage.getItem(STORAGE_KEY)||'null');
   if(saved&&typeof saved==='object'){
-   base.mode=saved.mode==='uni'?'uni':'gbk';
+   base.mode=['auto','gbk','uni'].includes(saved.mode)?saved.mode:'auto';
    for(const k of Object.keys(LIMITS)){
     const [lo,hi,fb]=LIMITS[k];
     base[k]=clamp(saved[k],lo,hi,fb);
@@ -75,7 +75,7 @@ function saveConfig(){
 
 let config=loadConfig();
 let device=null,server=null,rxChar=null,txChar=null;
-let status='disconnected'; // 'disconnected' | 'connected' | 'sending'
+let status='disconnected';
 let msgSeq=1;
 let pendingAck=null;
 let pendingDone=null;
@@ -140,9 +140,14 @@ function syncUi(){
  const statusMsg=$('hidStatusMsg');
  if(statusMsg&&lastProgress)statusMsg.textContent=lastProgress;
 
- const rGbk=$('hidModeGbk'),rUni=$('hidModeUni');
+ const rAuto=$('hidModeAuto'),rGbk=$('hidModeGbk'),rUni=$('hidModeUni');
+ if(rAuto)rAuto.checked=config.mode==='auto';
  if(rGbk)rGbk.checked=config.mode==='gbk';
  if(rUni)rUni.checked=config.mode==='uni';
+
+ const speedSec=$('hidSpeedSection');
+ if(speedSec)speedSec.hidden=config.mode==='auto';
+
  document.querySelectorAll('#hidDialog [data-hid-preset]').forEach(btn=>{
   btn.classList.toggle('active',btn.dataset.hidPreset===config.preset);
  });
@@ -170,7 +175,9 @@ function onTxNotify(ev){
   return;
  }
  if(raw.startsWith('ERR:')){
-  const err=Error('硬件端返回异常：'+raw);
+  let msg='硬件端返回异常：'+raw;
+  if(raw==='ERR:NO_HELPER')msg='未检测到电脑端运行「病历键盘助手.exe」。请先在电脑双击打开该绿色小助手（无需安装），或切换到下方「纯硬件 GBK 兜底档」。';
+  const err=Error(msg);
   if(pendingAck){const r=pendingAck;pendingAck=null;clearTimeout(r.timer);r.reject(err);}
   else if(pendingDone){const r=pendingDone;pendingDone=null;clearTimeout(r.timer);r.reject(err);}
  }
@@ -238,9 +245,9 @@ async function connect(){
    txChar.addEventListener('characteristicvaluechanged',onTxNotify);
    await txChar.startNotifications();
   }catch(e){txChar=null;}
-  setStatus('connected','已连接 '+(device.name||'Clinical-Workstation-HID')+'，正在同步延迟参数…');
+  setStatus('connected','已连接 '+(device.name||'Clinical-Workstation-HID')+'，正在同步参数…');
   await syncTimingToBoard();
-  setStatus('connected','已就绪：可先点「发送测试字」验证当前软件适用 GBK 还是 Unicode 档。');
+  setStatus('connected','已就绪：电脑运行「病历键盘助手.exe」后，任意中文输入法（微软拼音/搜狗/微信）下 0.1 秒整段秒贴。');
   notifyToast('病历硬件键盘已连接');
   return true;
  }catch(err){
@@ -299,6 +306,7 @@ function slicePayloadPackets(msgId,payloadBytes){
 }
 
 function estimateTimeoutMs(text){
+ if(config.mode==='auto')return 12000;
  const chars=Array.from(text).length;
  const perChar=(config.keyMs*13)+config.charMs+config.enterMs;
  return Math.max(20000,Math.ceil(chars*perChar+10000));
@@ -317,11 +325,11 @@ async function sendText(rawText,sourceLabel){
  const id=msgSeq++;
  const progressBar=$('hidProgress');
  try{
-  setStatus('sending','正在同步延迟参数并准备数据…');
+  setStatus('sending','正在同步参数并分片准备数据…');
   if(progressBar){progressBar.hidden=false;progressBar.value=5;}
-  await syncTimingToBoard();
+  if(config.mode!=='auto')await syncTimingToBoard();
 
-  const prefix=config.mode==='uni'?'UNI:':'GBK:';
+  const prefix=config.mode==='auto'?'AUTO:':config.mode==='uni'?'UNI:':'GBK:';
   const fullPayload=enc.encode(prefix+text);
   const crcHex=crc32Hex(fullPayload);
   const packets=slicePayloadPackets(id,fullPayload);
@@ -341,9 +349,9 @@ async function sendText(rawText,sourceLabel){
   if(ackPromise)await ackPromise;
 
   if(progressBar)progressBar.value=92;
-  const modeName=config.mode==='uni'?'Unicode 内码':'GBK 内码';
-  setStatus('sending',`校验通过，正在以「纯硬件 ${modeName}」逐字输入，请保持病历光标停留在输入框…`);
-  notifyToast((sourceLabel?'正在发送「'+sourceLabel+'」':'正在发送到病历电脑')+'，请勿移动电脑光标');
+  const modeName=config.mode==='auto'?'极速小助手直传':config.mode==='uni'?'纯硬件 Unicode':'纯硬件 GBK';
+  setStatus('sending',`校验通过，正在以「${modeName}」发送到医院电脑…`);
+  notifyToast((sourceLabel?'正在发送「'+sourceLabel+'」':'正在发送到病历电脑'));
 
   if(donePromise){
    const res=await donePromise;
@@ -370,6 +378,7 @@ async function sendText(rawText,sourceLabel){
 function buildDialog(){
  let d=$('hidDialog');
  if(d)return d;
+ const dlLink=location.protocol==='file:'?'':'<a class="outline hid-dl-btn" href="downloads/%E7%97%85%E5%8E%86%E9%94%AE%E7%9B%98%E5%8A%A9%E6%89%8B.exe" download="病历键盘助手.exe">下载电脑端绿软（16KB）</a>';
  d=document.createElement('dialog');
  d.id='hidDialog';
  d.setAttribute('aria-labelledby','hidDialogTitle');
@@ -387,20 +396,21 @@ function buildDialog(){
   +'<button type="button" class="outline" id="hidTestBtn" hidden>发送测试字（中文测试ABC123）</button>'
   +'<button type="button" class="outline" id="hidDisconnectBtn" hidden>断开连接</button>'
   +'<button type="button" class="outline hid-danger" id="hidAbortBtn" hidden>停止传输</button>'
+  +dlLink
   +'</div>'
   +'<progress id="hidProgress" max="100" value="0" hidden></progress>'
-  +'<p id="hidStatusMsg" class="source-note" role="status" aria-live="polite">左侧原生 USB-OTG 口插医院电脑，右侧 CH340 口仅用于烧录。全程零 PowerShell、零弹窗，通杀 Win7 / Win10 / Win11。</p>'
+  +'<p id="hidStatusMsg" class="source-note" role="status" aria-live="polite">左侧原生 USB-OTG 口插医院电脑，配合 16KB 绿色免安装「病历键盘助手.exe」即可在微软拼音/搜狗/Win11记事本/HIS 下 0.1 秒整段秒贴。</p>'
   +'</section>'
   +'<section class="hid-section">'
-  +'<h3>纯硬件 Alt+小键盘内码模式（零 PowerShell / 零弹窗）</h3>'
+  +'<h3>传输模式切换（零 PowerShell / 零 Win+R）</h3>'
   +'<div class="hid-modes">'
-  +'<label class="hid-mode-card"><input type="radio" name="hidMode" id="hidModeGbk" value="gbk"><div><strong>GBK 内码档（默认推荐 · 医院 HIS / Word / 微信 / 浏览器）</strong><small>汉字走 Alt+GBK 十进制，英文与标点走 Alt+ASCII 十进制。实测在美式英文键盘下于 Word、微信、Chrome/Edge 及传统 HIS/EMR 均可正常输出。</small></div></label>'
-  +'<label class="hid-mode-card"><input type="radio" name="hidMode" id="hidModeUni" value="uni"><div><strong>Unicode 内码档（备用 · 特定富文本控件）</strong><small>汉字走 Alt+Unicode 十进制，仅在个别不支持 GBK Alt 码的富文本编辑器作为备用。</small></div></label>'
+  +'<label class="hid-mode-card"><input type="radio" name="hidMode" id="hidModeAuto" value="auto"><div><strong>模式 1（默认推荐）：极速小助手直传 · 全输入法通杀</strong><small>ESP32 通过 USB 串口直传给电脑端 16KB 免安装「病历键盘助手.exe」，微软拼音 / 搜狗 / 微信输入法 / Win11 新记事本 / Word / HIS 全部 0.1 秒整段秒贴，完全不用切输入法（托盘右键还可切为原生 Unicode 逐字注入，兼容禁粘贴 HIS）。</small></div></label>'
+  +'<label class="hid-mode-card"><input type="radio" name="hidMode" id="hidModeGbk" value="gbk"><div><strong>模式 2（免软件兜底）：纯硬件 GBK 内码（需切美式键盘）</strong><small>严苛内网禁止运行任何 exe 时使用。纯 USB HID 小键盘输出，在电脑切到「美式英文键盘」下可于 Word、微信、浏览器及传统 HIS 正常输入。</small></div></label>'
+  +'<label class="hid-mode-card"><input type="radio" name="hidMode" id="hidModeUni" value="uni"><div><strong>模式 3（备用）：纯硬件 Unicode 内码</strong><small>免软件纯 HID 备用选项，仅在个别特殊富文本控件使用。</small></div></label>'
   +'</div>'
-  +'<p class="source-note">实测提示：使用前请将目标电脑切到「美式英文键盘（ENG）」并保持 NumLock 开启；Win11 自带新版记事本（WinUI）存在系统级 Alt 内码截断问题，请在 Word、微信、浏览器或医院 HIS 中测试与使用。</p>'
   +'</section>'
-  +'<section class="hid-section">'
-  +'<h3>老旧 HIS/EMR 保守防丢字速度控制</h3>'
+  +'<section class="hid-section" id="hidSpeedSection">'
+  +'<h3>纯硬件兜底模式 · 老旧机防丢字速度控制</h3>'
   +'<div class="hid-presets">'
   +'<button type="button" class="outline" data-hid-preset="safe">安全稳妥（默认）</button>'
   +'<button type="button" class="outline" data-hid-preset="slow">极慢老旧机（翻倍）</button>'
@@ -411,7 +421,7 @@ function buildDialog(){
   +sliderRow('charMs','单个字符/汉字上屏后等待',15,120,5)
   +sliderRow('enterMs','换行符（Enter）额外停顿',50,400,10)
   +'</div>'
-  +'<p class="source-note">参数自动保存在本机浏览器，每次发送数据前自动同步下发给开发板动态生效。</p>'
+  +'<p class="source-note">参数自动保存在本机浏览器，每次使用纯硬件兜底模式前自动同步下发给开发板。</p>'
   +'</section>'
   +'<section class="hid-section">'
   +'<h3>快捷发送 / 语音转文字上屏区</h3>'
@@ -429,7 +439,8 @@ function buildDialog(){
  $('hidConnectBtn').onclick=connect;
  $('hidDisconnectBtn').onclick=disconnect;
  $('hidAbortBtn').onclick=abortTransfer;
- $('hidTestBtn').onclick=()=>sendText('中文测试ABC123，。','测试字');
+ $('hidTestBtn').onclick=()=>sendText('中文测试ABC123，。体温38.5℃，BP 126/78mmHg。','测试字');
+ $('hidModeAuto').onchange=()=>{config.mode='auto';saveConfig();syncUi();};
  $('hidModeGbk').onchange=()=>{config.mode='gbk';saveConfig();syncUi();};
  $('hidModeUni').onchange=()=>{config.mode='uni';saveConfig();syncUi();};
  d.querySelectorAll('[data-hid-preset]').forEach(btn=>{

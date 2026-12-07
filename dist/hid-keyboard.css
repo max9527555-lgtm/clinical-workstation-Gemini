@@ -29,6 +29,8 @@
 #hidDialog .primary{width:auto}
 .hid-danger{color:#b91c1c;border-color:#f5b5b5;background:#fff5f5}
 .hid-danger:hover{background:#fee2e2;border-color:#dc2626}
+.hid-dl-btn{display:inline-flex;align-items:center;min-height:44px;padding:10px 14px;border:1px solid #d8e0e5;border-radius:7px;font-size:13px;color:var(--accent,#286a19);text-decoration:none!important}
+.hid-dl-btn:hover{border-color:#94c680;background:#f5fbf2}
 #hidProgress{margin-top:12px}
 
 .hid-modes{display:grid;grid-template-columns:1fr;gap:10px}

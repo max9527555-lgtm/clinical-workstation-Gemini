@@ -1,0 +1,45 @@
+; Windows 7 USB CDC driver INF for ESP32-S3 Clinical Workstation HID Composite Device
+; Uses Microsoft built-in usbser.sys (only needed on Windows 7 if Device Manager shows yellow exclamation; Win10/11 are 100% driverless)
+[Version]
+Signature="$Windows NT$"
+Class=Ports
+ClassGuid={4D36E978-E325-11CE-BFC1-08002BE10318}
+Provider=%MANUFACTURER%
+DriverVer=12/08/2026,1.0.0.0
+
+[Manufacturer]
+%MANUFACTURER%=DeviceList,NTx86,NTamd64
+
+[DeviceList.NTx86]
+%DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1001&MI_00
+%DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1001
+
+[DeviceList.NTamd64]
+%DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1001&MI_00
+%DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1001
+
+[DriverInstall]
+include=mdmcpq.inf,usbser.inf
+CopyFiles=FakeModemCopyFileSection
+AddReg=DriverInstall.AddReg
+
+[DriverInstall.AddReg]
+HKR,,DevLoader,,*ntkern
+HKR,,NTMPDriver,,usbser.sys
+HKR,,EnumPropPages32,,"MsPorts.dll,SerialPortPropPageProvider"
+
+[DriverInstall.Services]
+include=mdmcpq.inf
+AddService=usbser,0x00000002,DriverService
+
+[DriverService]
+DisplayName=%SERVICE%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\usbser.sys
+
+[Strings]
+MANUFACTURER="ClinicalWorkstation"
+DESCRIPTION="Clinical Workstation ESP32-S3 USB Bridge"
+SERVICE="USB RS-232 Emulation Driver"
