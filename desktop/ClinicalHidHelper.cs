@@ -1,12 +1,10 @@
-// Clinical Workstation Companion Helper v4 (Win7 / Win10 / Win11, zero dependencies, single ~16KB .exe)
-// Embedded directly inside ESP32-S3's built-in Read-Only USB Flash Drive (USBMSC) AND offline package.
-// Receives UTF-8 medical records from ESP32-S3 USB-CDC Serial and injects directly via Win32
-// CF_UNICODETEXT Clipboard + Ctrl+V OR SendInput(KEYEVENTF_UNICODE), 100% immune to Chinese IMEs.
+// Clinical Workstation Companion Helper v5 (Win7 / Win10 / Win11, single ~14KB .exe)
+// Ultra-minimal zero-config tray bridge: all input modes are controlled solely from the Web UI.
+// Supports PASTE:<id>:<b64> (CF_UNICODETEXT + Ctrl+V + restore clipboard) and
+// TYPE:<id>:<b64> (Win32 SendInput KEYEVENTF_UNICODE for EMRs blocking Ctrl+V).
 
 using System;
-using System.Collections.Generic;
 using System.Drawing;
-using System.IO;
 using System.IO.Ports;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -21,8 +19,6 @@ namespace ClinicalHidHelper
         public const uint KEYEVENTF_KEYUP = 0x0002;
         public const uint KEYEVENTF_UNICODE = 0x0004;
         public const ushort VK_CONTROL = 0x11;
-        public const ushort VK_SHIFT = 0x10;
-        public const ushort VK_MENU = 0x12;
         public const ushort VK_V = 0x56;
         public const ushort VK_RETURN = 0x0D;
         public const ushort VK_TAB = 0x09;
@@ -45,21 +41,16 @@ namespace ClinicalHidHelper
         [StructLayout(LayoutKind.Sequential)]
         public struct MOUSEINPUT
         {
-            public int dx;
-            public int dy;
-            public uint mouseData;
-            public uint dwFlags;
-            public uint time;
+            public int dx, dy;
+            public uint mouseData, dwFlags, time;
             public IntPtr dwExtraInfo;
         }
 
         [StructLayout(LayoutKind.Sequential)]
         public struct KEYBDINPUT
         {
-            public ushort wVk;
-            public ushort wScan;
-            public uint dwFlags;
-            public uint time;
+            public ushort wVk, wScan;
+            public uint dwFlags, time;
             public IntPtr dwExtraInfo;
         }
 
@@ -67,8 +58,7 @@ namespace ClinicalHidHelper
         public struct HARDWAREINPUT
         {
             public uint uMsg;
-            public ushort wParamL;
-            public ushort wParamH;
+            public ushort wParamL, wParamH;
         }
 
         [DllImport("user32.dll", SetLastError = true)]
@@ -117,39 +107,51 @@ namespace ClinicalHidHelper
         {
             if (string.IsNullOrEmpty(text)) return;
             int sz = Marshal.SizeOf(typeof(INPUT));
+            INPUT[] batch = new INPUT[16];
+            int count = 0;
+
             for (int i = 0; i < text.Length; i++)
             {
                 char ch = text[i];
                 if (ch == '\r') continue;
-                if (ch == '\n')
+                if (ch == '\n' || ch == '\t')
                 {
-                    SendVkTap(VK_RETURN);
-                    Thread.Sleep(22);
+                    if (count > 0)
+                    {
+                        SendInput((uint)count, batch, sz);
+                        count = 0;
+                        Thread.Sleep(4);
+                    }
+                    SendVkTap(ch == '\n' ? VK_RETURN : VK_TAB);
+                    Thread.Sleep(ch == '\n' ? 22 : 10);
                     continue;
                 }
-                if (ch == '\t')
+                batch[count] = default(INPUT);
+                batch[count].type = INPUT_KEYBOARD;
+                batch[count].u.ki.wScan = ch;
+                batch[count].u.ki.dwFlags = KEYEVENTF_UNICODE;
+                count++;
+
+                batch[count] = default(INPUT);
+                batch[count].type = INPUT_KEYBOARD;
+                batch[count].u.ki.wScan = ch;
+                batch[count].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+                count++;
+
+                if (count >= 16)
                 {
-                    SendVkTap(VK_TAB);
-                    Thread.Sleep(10);
-                    continue;
+                    SendInput((uint)count, batch, sz);
+                    count = 0;
+                    Thread.Sleep(4);
                 }
-                INPUT[] inputs = new INPUT[2];
-                inputs[0].type = INPUT_KEYBOARD;
-                inputs[0].u.ki.wScan = ch;
-                inputs[0].u.ki.dwFlags = KEYEVENTF_UNICODE;
-                inputs[1].type = INPUT_KEYBOARD;
-                inputs[1].u.ki.wScan = ch;
-                inputs[1].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-                SendInput(2, inputs, sz);
-                if ((i & 7) == 7) Thread.Sleep(4);
             }
+            if (count > 0) SendInput((uint)count, batch, sz);
         }
     }
 
-    // Hidden message-only STA dispatcher window that NEVER steals focus from HIS/EMR
+    // Hidden non-activating STA dispatcher so incoming records never steal focus from HIS/EMR
     sealed class HiddenDispatcher : NativeWindow, IDisposable
     {
-        private delegate void ActionDelegate();
         public Control SyncControl;
 
         public HiddenDispatcher()
@@ -174,99 +176,49 @@ namespace ClinicalHidHelper
         private readonly NotifyIcon _tray;
         private readonly ToolStripMenuItem _statusItem;
         private readonly ToolStripMenuItem _lastItem;
-        private readonly ToolStripMenuItem _modePasteItem;
-        private readonly ToolStripMenuItem _modeUnicodeItem;
-        private readonly ToolStripMenuItem _restoreClipItem;
         private readonly HiddenDispatcher _dispatcher;
         private IntPtr _currentIconHandle = IntPtr.Zero;
 
         private volatile bool _running = true;
-        private volatile bool _useUnicodeTyping = false;
-        private volatile bool _restoreClipboard = true;
         private readonly Thread _worker;
 
-        private string _connectedPort = null;
         private SerialPort _activePort = null;
         private readonly object _portLock = new object();
+
+        // Reusable clipboard-restore timer to prevent race overwrites on rapid back-to-back pastes
+        private System.Windows.Forms.Timer _restoreTimer = null;
+        private string _savedClipboard = null;
+        private bool _hasSavedClipboard = false;
 
         public HelperAppContext()
         {
             _dispatcher = new HiddenDispatcher();
 
-            _statusItem = new ToolStripMenuItem("状态：正在自动查找 ESP32-S3 病历键盘…");
+            _statusItem = new ToolStripMenuItem("状态：正在自动连接病历键盘…");
             _statusItem.Enabled = false;
             _lastItem = new ToolStripMenuItem("最近接收：暂无");
             _lastItem.Enabled = false;
 
-            _modePasteItem = new ToolStripMenuItem("上屏方式：极速剪贴板粘贴（默认 · 0.1秒秒贴）");
-            _modePasteItem.Checked = true;
-            _modePasteItem.Click += (s, e) => SetInjectMode(false);
-
-            _modeUnicodeItem = new ToolStripMenuItem("上屏方式：原生 Unicode 逐字注入（兼容禁粘贴 HIS）");
-            _modeUnicodeItem.Checked = false;
-            _modeUnicodeItem.Click += (s, e) => SetInjectMode(true);
-
-            _restoreClipItem = new ToolStripMenuItem("粘贴后自动恢复原剪贴板文本");
-            _restoreClipItem.Checked = true;
-            _restoreClipItem.Click += (s, e) =>
-            {
-                _restoreClipboard = !_restoreClipboard;
-                _restoreClipItem.Checked = _restoreClipboard;
-            };
-
-            var testItem = new ToolStripMenuItem("本机测试上屏（3秒后输出测试字）");
-            testItem.Click += (s, e) =>
-            {
-                ShowBalloon("本机测试", "请在 3 秒内把光标点进记事本 / 微信 / Word / HIS 输入框…");
-                ThreadPool.QueueUserWorkItem(_ =>
-                {
-                    Thread.Sleep(3000);
-                    InjectTextOnSta("中文测试ABC123，。体温38.5℃，BP 126/78mmHg。");
-                });
-            };
-
-            var exitItem = new ToolStripMenuItem("退出病历键盘助手");
+            var exitItem = new ToolStripMenuItem("退出");
             exitItem.Click += (s, e) => ExitCleanly();
 
             var menu = new ContextMenuStrip();
             menu.Items.Add(_statusItem);
             menu.Items.Add(_lastItem);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(_modePasteItem);
-            menu.Items.Add(_modeUnicodeItem);
-            menu.Items.Add(_restoreClipItem);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(testItem);
             menu.Items.Add(exitItem);
 
             _tray = new NotifyIcon();
             SetTrayIcon(false);
-            _tray.Text = "临床工作站 · 病历键盘助手（等待连接）";
+            _tray.Text = "病历键盘助手（等待连接）";
             _tray.ContextMenuStrip = menu;
             _tray.Visible = true;
-            _tray.DoubleClick += (s, e) =>
-            {
-                string msg = _connectedPort != null
-                    ? "已连接病历键盘（" + _connectedPort + "），当前模式：" + (_useUnicodeTyping ? "Unicode 逐字注入" : "极速剪贴板秒贴")
-                    : "未检测到 ESP32-S3 病历键盘，请将开发板左侧 USB 口插入电脑。";
-                ShowBalloon("病历键盘助手", msg);
-            };
-
-            ShowBalloon("病历键盘助手已启动", "正在后台自动识别 ESP32-S3 病历键盘，微软拼音/搜狗输入法无需切换。");
 
             _worker = new Thread(SerialLoop);
             _worker.IsBackground = true;
             _worker.Start();
         }
 
-        private void SetInjectMode(bool unicodeTyping)
-        {
-            _useUnicodeTyping = unicodeTyping;
-            _modePasteItem.Checked = !unicodeTyping;
-            _modeUnicodeItem.Checked = unicodeTyping;
-        }
-
-        // Fix GDI HICON leak: properly destroy previous native icon handle on state change
         private void SetTrayIcon(bool connected)
         {
             using (var bmp = new Bitmap(32, 32))
@@ -274,9 +226,7 @@ namespace ClinicalHidHelper
             {
                 g.Clear(Color.Transparent);
                 using (var bg = new SolidBrush(connected ? Color.FromArgb(69, 175, 42) : Color.FromArgb(120, 134, 146)))
-                {
                     g.FillRectangle(bg, 2, 2, 28, 28);
-                }
                 using (var fg = new SolidBrush(Color.White))
                 {
                     g.FillRectangle(fg, 13, 7, 6, 18);
@@ -303,32 +253,13 @@ namespace ClinicalHidHelper
             catch { }
         }
 
-        private void ShowBalloon(string title, string text)
-        {
-            RunOnUi(() =>
-            {
-                try
-                {
-                    _tray.BalloonTipTitle = title;
-                    _tray.BalloonTipText = text;
-                    _tray.ShowBalloonTip(2200);
-                }
-                catch { }
-            });
-        }
-
         private void UpdateConnectionUi(string portName)
         {
-            _connectedPort = portName;
             RunOnUi(() =>
             {
                 bool ok = !string.IsNullOrEmpty(portName);
-                _statusItem.Text = ok
-                    ? "状态：已连接病历键盘（" + portName + "）"
-                    : "状态：等待插入 ESP32-S3 病历键盘…";
-                _tray.Text = ok
-                    ? "病历键盘助手 · 已连接 " + portName
-                    : "病历键盘助手 · 等待插入设备";
+                _statusItem.Text = ok ? "状态：已连接（" + portName + "）" : "状态：等待插入病历键盘…";
+                _tray.Text = ok ? "病历键盘助手 · 已连接 " + portName : "病历键盘助手 · 等待连接";
                 SetTrayIcon(ok);
             });
         }
@@ -337,18 +268,15 @@ namespace ClinicalHidHelper
         {
             string snippet = text.Replace("\r", "").Replace("\n", " ");
             if (snippet.Length > 18) snippet = snippet.Substring(0, 18) + "…";
-            RunOnUi(() =>
-            {
-                _lastItem.Text = "最近接收：" + snippet + "（" + text.Length + "字）";
-            });
+            RunOnUi(() => { _lastItem.Text = "最近接收：" + snippet + "（" + text.Length + "字）"; });
         }
 
-        private void InjectTextOnSta(string text)
+        private void InjectText(string text, bool unicodeType)
         {
             if (string.IsNullOrEmpty(text)) return;
             string normalized = text.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\r\n");
 
-            if (_useUnicodeTyping)
+            if (unicodeType)
             {
                 NativeMethods.SendUnicodeText(normalized);
                 UpdateLastTextUi(text);
@@ -359,14 +287,13 @@ namespace ClinicalHidHelper
             {
                 RunOnUi(() =>
                 {
-                    string prevText = null;
-                    bool hadText = false;
                     try
                     {
-                        if (_restoreClipboard && Clipboard.ContainsText())
+                        if (_restoreTimer != null) _restoreTimer.Stop();
+                        if (!_hasSavedClipboard && Clipboard.ContainsText())
                         {
-                            prevText = Clipboard.GetText();
-                            hadText = true;
+                            _savedClipboard = Clipboard.GetText();
+                            _hasSavedClipboard = true;
                         }
                         bool setOk = false;
                         for (int tries = 0; tries < 5 && !setOk; tries++)
@@ -383,18 +310,25 @@ namespace ClinicalHidHelper
                             Thread.Sleep(25);
                             NativeMethods.SendCtrlV();
                             UpdateLastTextUi(text);
-                            if (_restoreClipboard && hadText && prevText != null)
+                            if (_hasSavedClipboard && _savedClipboard != null)
                             {
-                                string restoreVal = prevText;
-                                var t = new System.Windows.Forms.Timer();
-                                t.Interval = 450;
-                                t.Tick += (s2, e2) =>
+                                if (_restoreTimer == null)
                                 {
-                                    t.Stop();
-                                    t.Dispose();
-                                    try { Clipboard.SetDataObject(restoreVal, true, 3, 20); } catch { }
-                                };
-                                t.Start();
+                                    _restoreTimer = new System.Windows.Forms.Timer();
+                                    _restoreTimer.Interval = 450;
+                                    _restoreTimer.Tick += (s2, e2) =>
+                                    {
+                                        _restoreTimer.Stop();
+                                        string val = _savedClipboard;
+                                        _savedClipboard = null;
+                                        _hasSavedClipboard = false;
+                                        if (val != null)
+                                        {
+                                            try { Clipboard.SetDataObject(val, true, 3, 20); } catch { }
+                                        }
+                                    };
+                                }
+                                _restoreTimer.Start();
                             }
                         }
                         else
@@ -425,27 +359,24 @@ namespace ClinicalHidHelper
                 sp = new SerialPort(portName, 115200, Parity.None, 8, StopBits.One);
                 sp.Encoding = Encoding.UTF8;
                 sp.NewLine = "\n";
-                sp.ReadBufferSize = 131072; // 128KB RX buffer: prevents overflow on very long clinical records
+                sp.ReadBufferSize = 131072;
                 sp.WriteBufferSize = 16384;
                 sp.DtrEnable = true;
                 sp.RtsEnable = false;
-                sp.ReadTimeout = 220;
+                sp.ReadTimeout = 200;
                 sp.WriteTimeout = 300;
                 sp.Open();
-                Thread.Sleep(40);
+                Thread.Sleep(35);
                 sp.DiscardInBuffer();
                 sp.Write("PING\n");
 
                 int startTick = Environment.TickCount;
-                while (unchecked(Environment.TickCount - startTick) < 380 && _running)
+                while (unchecked(Environment.TickCount - startTick) < 350 && _running)
                 {
                     try
                     {
                         string line = sp.ReadLine().Trim();
-                        if (line.StartsWith("PONG:CLINICAL-HID"))
-                        {
-                            return sp;
-                        }
+                        if (line.StartsWith("PONG:CLINICAL-HID")) return sp;
                     }
                     catch (TimeoutException) { }
                 }
@@ -471,12 +402,7 @@ namespace ClinicalHidHelper
             while (_running)
             {
                 SerialPort port = null;
-
-                // Fast-path: probe last known port first, then higher-numbered USB COM ports first
-                if (!string.IsNullOrEmpty(lastKnownPort))
-                {
-                    port = TryProbePort(lastKnownPort);
-                }
+                if (!string.IsNullOrEmpty(lastKnownPort)) port = TryProbePort(lastKnownPort);
 
                 if (port == null)
                 {
@@ -502,13 +428,13 @@ namespace ClinicalHidHelper
                 lastKnownPort = port.PortName;
                 lock (_portLock) { _activePort = port; }
                 UpdateConnectionUi(port.PortName);
-                ShowBalloon("已连接病历键盘", "已自动识别 " + port.PortName + "，可在任意中文输入法下 0.1 秒秒贴病历。");
 
                 try
                 {
                     port.ReadTimeout = 250;
                     sb.Length = 0;
                     int lastPing = Environment.TickCount;
+                    int lastRx = Environment.TickCount;
 
                     while (_running && port.IsOpen)
                     {
@@ -517,34 +443,33 @@ namespace ClinicalHidHelper
                             string chunk = port.ReadExisting();
                             if (!string.IsNullOrEmpty(chunk))
                             {
+                                lastRx = Environment.TickCount;
                                 sb.Append(chunk);
                                 string cur = sb.ToString();
-                                int startIdx = 0;
-                                int nl;
+                                int startIdx = 0, nl;
                                 while ((nl = cur.IndexOf('\n', startIdx)) >= 0)
                                 {
                                     string line = cur.Substring(startIdx, nl - startIdx).Trim('\r', '\n', ' ');
                                     startIdx = nl + 1;
                                     HandleBoardLine(port, line);
                                 }
-                                if (startIdx > 0)
-                                {
-                                    sb.Remove(0, startIdx);
-                                }
-                                else if (sb.Length > 262144)
-                                {
-                                    sb.Length = 0; // Guard against malformed unbounded stream
-                                }
+                                if (startIdx > 0) sb.Remove(0, startIdx);
+                                else if (sb.Length > 262144) sb.Length = 0;
                             }
                             else
                             {
                                 Thread.Sleep(12);
                             }
 
-                            if (unchecked(Environment.TickCount - lastPing) > 4000)
+                            int nowTick = Environment.TickCount;
+                            if (unchecked(nowTick - lastPing) > 4000)
                             {
-                                lastPing = Environment.TickCount;
+                                lastPing = nowTick;
                                 port.Write("PING\n");
+                            }
+                            if (unchecked(nowTick - lastRx) > 13000)
+                            {
+                                break; // Re-probe if board stalled after OS sleep/resume
                             }
                         }
                         catch (TimeoutException) { }
@@ -566,23 +491,25 @@ namespace ClinicalHidHelper
         private void HandleBoardLine(SerialPort port, string line)
         {
             if (string.IsNullOrEmpty(line)) return;
-            if (line.StartsWith("PASTE:"))
+            bool isPaste = line.StartsWith("PASTE:");
+            bool isType = !isPaste && line.StartsWith("TYPE:");
+            if (!isPaste && !isType) return;
+
+            int prefixLen = isPaste ? 6 : 5;
+            int c1 = line.IndexOf(':', prefixLen);
+            if (c1 <= prefixLen) return;
+            string msgId = line.Substring(prefixLen, c1 - prefixLen);
+            string b64 = line.Substring(c1 + 1);
+            try
             {
-                int c1 = line.IndexOf(':', 6);
-                if (c1 <= 6) return;
-                string msgId = line.Substring(6, c1 - 6);
-                string b64 = line.Substring(c1 + 1);
-                try
-                {
-                    byte[] raw = Convert.FromBase64String(b64);
-                    string text = Encoding.UTF8.GetString(raw);
-                    InjectTextOnSta(text);
-                    port.Write("HELPER_OK:" + msgId + "\n");
-                }
-                catch
-                {
-                    try { port.Write("HELPER_ERR:" + msgId + "\n"); } catch { }
-                }
+                byte[] raw = Convert.FromBase64String(b64);
+                string text = Encoding.UTF8.GetString(raw);
+                InjectText(text, isType);
+                port.Write("HELPER_OK:" + msgId + "\n");
+            }
+            catch
+            {
+                try { port.Write("HELPER_ERR:" + msgId + "\n"); } catch { }
             }
         }
 
@@ -595,6 +522,11 @@ namespace ClinicalHidHelper
                 {
                     try { _activePort.Close(); } catch { }
                 }
+            }
+            if (_restoreTimer != null)
+            {
+                try { _restoreTimer.Stop(); _restoreTimer.Dispose(); } catch { }
+                _restoreTimer = null;
             }
             _tray.Visible = false;
             Icon oldIcon = _tray.Icon;
@@ -616,13 +548,9 @@ namespace ClinicalHidHelper
         static void Main()
         {
             bool createdNew;
-            using (var mutex = new Mutex(true, "Local\\ClinicalWorkstationHidHelperV4", out createdNew))
+            using (var mutex = new Mutex(true, "Local\\ClinicalWorkstationHidHelperV5", out createdNew))
             {
-                if (!createdNew)
-                {
-                    MessageBox.Show("「病历键盘助手」已在电脑右下角托盘运行，无需重复打开。", "临床工作站", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    return;
-                }
+                if (!createdNew) return;
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new HelperAppContext());

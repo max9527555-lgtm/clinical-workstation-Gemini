@@ -1,11 +1,11 @@
-/* Clinical Workstation Web Bluetooth -> ESP32-S3 3-in-1 (USB-MSC + USB-CDC + USB-HID) controller (v4). */
+/* Clinical Workstation Web Bluetooth -> ESP32-S3 3-in-1 (USB-MSC + USB-CDC + USB-HID) controller (v5). */
 (function(g){
 'use strict';
 
 const NUS_SERVICE='6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_RX_CHAR='6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_TX_CHAR='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
-const STORAGE_KEY='clinical-hid-config-v4';
+const STORAGE_KEY='clinical-hid-config-v5';
 const MAX_BLE_PACKET=180;
 
 const PRESETS={
@@ -53,11 +53,13 @@ function detectPreset(c){
 }
 
 function loadConfig(){
- const base={mode:'auto',preset:'safe',keyMs:25,charMs:35,enterMs:150};
+ const base={mode:'auto',helperType:false,preset:'safe',keyMs:25,charMs:35,enterMs:150};
  try{
-  const saved=JSON.parse(localStorage.getItem(STORAGE_KEY)||localStorage.getItem('clinical-hid-config-v3')||'null');
+  const raw=localStorage.getItem(STORAGE_KEY)||localStorage.getItem('clinical-hid-config-v4')||localStorage.getItem('clinical-hid-config-v3')||'null';
+  const saved=JSON.parse(raw);
   if(saved&&typeof saved==='object'){
    base.mode=saved.mode==='gbk'?'gbk':'auto';
+   base.helperType=Boolean(saved.helperType);
    for(const k of Object.keys(LIMITS)){
     const [lo,hi,fb]=LIMITS[k];
     base[k]=clamp(saved[k],lo,hi,fb);
@@ -81,6 +83,7 @@ let pendingAck=null;
 let pendingDone=null;
 let lastProgress='';
 let rafPending=false;
+let pendingPct=null;
 
 function $(id){return document.getElementById(id);}
 function notifyToast(msg){
@@ -92,6 +95,18 @@ function notifyToast(msg){
  notifyToast._t=setTimeout(()=>{n.style.display='none';},4500);
 }
 
+function openDialogEl(d){
+ if(!d||d.open)return;
+ if(typeof d.showModal==='function')d.showModal();
+ else{d.setAttribute('open','');d.classList.add('dialog-fallback-open');}
+}
+
+function closeDialogEl(d){
+ if(!d)return;
+ if(typeof d.close==='function'){if(d.open)d.close();}
+ else{d.removeAttribute('open');d.classList.remove('dialog-fallback-open');}
+}
+
 function isSupported(){
  return typeof navigator!=='undefined'&&!!navigator.bluetooth&&typeof navigator.bluetooth.requestDevice==='function';
 }
@@ -100,17 +115,24 @@ function isConnected(){
  return !!(device&&device.gatt&&device.gatt.connected&&rxChar);
 }
 
-function setStatus(next,msg,deferDom){
+function setStatus(next,msg){
  status=next;
  if(msg!==undefined)lastProgress=msg;
- if(deferDom){
-  if(!rafPending){
-   rafPending=true;
-   requestAnimationFrame(()=>{rafPending=false;syncUi();});
-  }
-  return;
- }
  syncUi();
+}
+
+function scheduleProgressDom(msg,pct){
+ lastProgress=msg;
+ pendingPct=pct;
+ if(rafPending)return;
+ rafPending=true;
+ requestAnimationFrame(()=>{
+  rafPending=false;
+  const statusMsg=$('hidStatusMsg');
+  if(statusMsg)statusMsg.textContent=lastProgress;
+  const bar=$('hidProgress');
+  if(bar&&pendingPct!==null)bar.value=pendingPct;
+ });
 }
 
 function statusLabel(){
@@ -152,6 +174,11 @@ function syncUi(){
  if(rAuto)rAuto.checked=config.mode==='auto';
  if(rGbk)rGbk.checked=config.mode==='gbk';
 
+ const helperSub=$('hidHelperSub');
+ if(helperSub)helperSub.hidden=config.mode!=='auto';
+ const helperUni=$('hidHelperUnicode');
+ if(helperUni)helperUni.checked=!!config.helperType;
+
  const speedSec=$('hidSpeedSection');
  if(speedSec)speedSec.hidden=config.mode==='auto';
 
@@ -191,9 +218,10 @@ function onTxNotify(ev){
 }
 
 function onDisconnected(){
+ if(txChar){try{txChar.removeEventListener('characteristicvaluechanged',onTxNotify);}catch(e){}}
  rxChar=null;txChar=null;server=null;
  settleWaiters(Error('蓝牙连接已断开'));
- setStatus('disconnected','蓝牙已断开，请重新点击“连接病历键盘”。');
+ setStatus('disconnected','蓝牙已断开（开发板恢复红色呼吸灯），请重新点击“连接病历键盘”。');
  notifyToast('病历硬件键盘蓝牙已断开');
 }
 
@@ -249,12 +277,13 @@ async function connect(){
   rxChar=await svc.getCharacteristic(NUS_RX_CHAR);
   try{
    txChar=await svc.getCharacteristic(NUS_TX_CHAR);
+   txChar.removeEventListener('characteristicvaluechanged',onTxNotify);
    txChar.addEventListener('characteristicvaluechanged',onTxNotify);
    await txChar.startNotifications();
   }catch(e){txChar=null;}
   setStatus('connected','已连接 '+(device.name||'Clinical-Workstation-HID')+'，正在同步参数…');
   if(config.mode!=='auto')await syncTimingToBoard();
-  setStatus('connected','已就绪：打开开发板自带只读U盘中的「病历键盘助手.exe」即可在任意中文输入法下 0.1 秒秒贴。');
+  setStatus('connected','已就绪（开发板绿灯呼吸 5 秒后自动熄灭）。所有输入方式均在此页面切换，电脑端绿软无需任何设置。');
   notifyToast('病历硬件键盘已连接');
   return true;
  }catch(err){
@@ -267,6 +296,7 @@ async function connect(){
 
 function disconnect(){
  if(status==='sending')return;
+ if(txChar){try{txChar.removeEventListener('characteristicvaluechanged',onTxNotify);}catch(e){}}
  if(device&&device.gatt&&device.gatt.connected){
   try{device.gatt.disconnect();}catch(e){}
  }
@@ -313,8 +343,10 @@ function slicePayloadPackets(msgId,payloadBytes){
 }
 
 function estimateTimeoutMs(text){
- if(config.mode==='auto')return 12000;
  const chars=Array.from(text).length;
+ if(config.mode==='auto'){
+  return config.helperType?Math.max(15000,Math.ceil(chars*20+6000)):12000;
+ }
  const perChar=(config.keyMs*13)+config.charMs+config.enterMs;
  return Math.max(20000,Math.ceil(chars*perChar+10000));
 }
@@ -336,7 +368,7 @@ async function sendText(rawText,sourceLabel){
   if(progressBar){progressBar.hidden=false;progressBar.value=5;}
   if(config.mode!=='auto')await syncTimingToBoard();
 
-  const prefix=config.mode==='auto'?'AUTO:':'GBK:';
+  const prefix=config.mode==='auto'?(config.helperType?'TYPE:':'AUTO:'):'GBK:';
   const fullPayload=enc.encode(prefix+text);
   const crcHex=crc32Hex(fullPayload);
   const packets=slicePayloadPackets(id,fullPayload);
@@ -345,8 +377,7 @@ async function sendText(rawText,sourceLabel){
    if(!isConnected())throw Error('传输中途蓝牙已断开');
    await writeChunk(packets[i]);
    const pct=Math.min(85,Math.round(10+(i+1)/packets.length*75));
-   if(progressBar)progressBar.value=pct;
-   setStatus('sending',`正在分片传输 ${i+1} / ${packets.length}（单包 ≤ ${MAX_BLE_PACKET}B）…`,true);
+   scheduleProgressDom(`正在分片传输 ${i+1} / ${packets.length}（单包 ≤ ${MAX_BLE_PACKET}B）…`,pct);
   }
 
   const endCmd=`E:${id}:${packets.length}:${fullPayload.length}:${crcHex}`;
@@ -356,7 +387,7 @@ async function sendText(rawText,sourceLabel){
   if(ackPromise)await ackPromise;
 
   if(progressBar)progressBar.value=92;
-  const modeName=config.mode==='auto'?'极速小助手直传':'纯硬件 GBK 内码';
+  const modeName=config.mode==='auto'?(config.helperType?'绿软 Unicode 逐字注入':'绿软极速粘贴'):'纯硬件 GBK 内码';
   setStatus('sending',`校验通过，正在以「${modeName}」发送到医院电脑…`);
   notifyToast((sourceLabel?'正在发送「'+sourceLabel+'」':'正在发送到病历电脑'));
 
@@ -385,7 +416,7 @@ async function sendText(rawText,sourceLabel){
 function buildDialog(){
  let d=$('hidDialog');
  if(d)return d;
- const dlLink=location.protocol==='file:'?'':'<a class="outline hid-dl-btn" href="downloads/%E7%97%85%E5%8E%86%E9%94%AE%E7%9B%98%E5%8A%A9%E6%89%8B.exe" download="病历键盘助手.exe">备用下载绿软（17KB）</a>';
+ const dlLink=location.protocol==='file:'?'':'<a class="outline hid-dl-btn" href="downloads/%E7%97%85%E5%8E%86%E9%94%AE%E7%9B%98%E5%8A%A9%E6%89%8B.exe" download="病历键盘助手.exe">备用下载绿软（14KB）</a>';
  d=document.createElement('dialog');
  d.id='hidDialog';
  d.setAttribute('aria-labelledby','hidDialogTitle');
@@ -406,12 +437,15 @@ function buildDialog(){
   +dlLink
   +'</div>'
   +'<progress id="hidProgress" max="100" value="0" hidden></progress>'
-  +'<p id="hidStatusMsg" class="source-note" role="status" aria-live="polite">开发板左侧 USB 口插电脑后，电脑会自动出现只读U盘「CLINICALHID」，直接打开里面的「病历键盘助手.exe」即可使用模式 1（硬件写保护，防医院电脑病毒感染）。</p>'
+  +'<p id="hidStatusMsg" class="source-note" role="status" aria-live="polite">开发板左侧 USB 口插电脑后，打开自动出现的只读U盘「CLINICALHID」双击运行「病历键盘助手.exe」（14KB 零设置后台运行）；灯光：未连蓝牙红灯呼吸 → 连上后 5 秒绿灯呼吸 → 自动熄灭（输入不闪烁）。</p>'
   +'</section>'
   +'<section class="hid-section">'
-  +'<h3>输入模式切换（仅保留最稳双模式 · 零 PowerShell）</h3>'
+  +'<h3>输入方式选择（网页端统一控制 · 助手零设置）</h3>'
   +'<div class="hid-modes">'
-  +'<label class="hid-mode-card"><input type="radio" name="hidMode" id="hidModeAuto" value="auto"><div><strong>模式 1（默认推荐）：内置绿软直传 · 微软拼音/搜狗/Win11记事本全通杀</strong><small>打开开发板自带只读U盘里的「病历键盘助手.exe」（17KB 免安装），任意中文输入法无需切换，Win7/10/11 全软件 0.1 秒整段秒贴（托盘右键可切换为原生 Unicode 逐字注入，兼容禁粘贴 HIS）。</small></div></label>'
+  +'<div class="hid-mode-group">'
+  +'<label class="hid-mode-card"><input type="radio" name="hidMode" id="hidModeAuto" value="auto"><div><strong>模式 1（默认推荐）：内置绿软直传 · 微软拼音/搜狗/Win11记事本全通杀</strong><small>打开开发板自带只读U盘里的「病历键盘助手.exe」（免安装、无任何多余选项），任意中文输入法无需切换，Win7/10/11 全软件 0.1 秒整段秒贴并自动恢复原剪贴板。</small></div></label>'
+  +'<label class="hid-sub-check" id="hidHelperSub"><input type="checkbox" id="hidHelperUnicode"><span>若医院老旧 HIS 禁用 Ctrl+V 粘贴，勾选此项改用绿软 Unicode 逐字注入</span></label>'
+  +'</div>'
   +'<label class="hid-mode-card"><input type="radio" name="hidMode" id="hidModeGbk" value="gbk"><div><strong>模式 2（严苛内网兜底）：纯硬件免软件 GBK 内码（需切美式键盘）</strong><small>适用于禁止运行任何 exe 的电脑。无需运行U盘程序，直接走纯 USB HID 小键盘输出，将电脑切到「美式英文键盘」后可在 Word、微信、浏览器及传统 HIS 正常输入。</small></div></label>'
   +'</div>'
   +'</section>'
@@ -440,14 +474,15 @@ function buildDialog(){
   +'</section>';
  document.body.appendChild(d);
 
- $('hidCloseBtn').onclick=()=>d.close();
- d.addEventListener('click',e=>{if(e.target===d)d.close();});
+ $('hidCloseBtn').onclick=()=>closeDialogEl(d);
+ d.addEventListener('click',e=>{if(e.target===d)closeDialogEl(d);});
  $('hidConnectBtn').onclick=connect;
  $('hidDisconnectBtn').onclick=disconnect;
  $('hidAbortBtn').onclick=abortTransfer;
  $('hidTestBtn').onclick=()=>sendText('中文测试ABC123，。体温38.5℃，BP 126/78mmHg。','测试字');
  $('hidModeAuto').onchange=()=>{config.mode='auto';saveConfig();syncUi();};
  $('hidModeGbk').onchange=()=>{config.mode='gbk';saveConfig();syncUi();};
+ $('hidHelperUnicode').onchange=()=>{config.helperType=$('hidHelperUnicode').checked;saveConfig();syncUi();};
  d.querySelectorAll('[data-hid-preset]').forEach(btn=>{
   btn.onclick=()=>{
    const p=PRESETS[btn.dataset.hidPreset];
@@ -482,7 +517,7 @@ function openDialog(prefillText,hintMsg){
  if(prefillText!==undefined&&$('hidQuickText'))$('hidQuickText').value=prefillText;
  if(hintMsg)lastProgress=hintMsg;
  syncUi();
- if(!d.open)d.showModal();
+ openDialogEl(d);
 }
 
 function initControls(){

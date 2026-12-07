@@ -1,12 +1,15 @@
 /*
- * Clinical Workstation ESP32-S3-N16R8 v4: 3-in-1 USB Composite Device
+ * Clinical Workstation ESP32-S3-N16R8 v5: 3-in-1 USB Composite Device
  *   1. USB-MSC (Read-Only 64KB FAT12 Virtual U-Disk): Plug into any Win7/10/11 PC and open
- *      the built-in "病历键盘助手.exe" directly from the popped-up drive — no U-disk or internet needed!
- *   2. USB-CDC Serial: High-speed UTF-8 bridge to "病历键盘助手.exe" for Mode 1 (0.1s instant paste,
- *      100% compatible with Microsoft Pinyin, Sogou IME, WeChat IME, Win11 Notepad, Word, Chrome, HIS).
+ *      the built-in "病历键盘助手.exe" directly from the popped-up drive — zero config, no internet needed.
+ *   2. USB-CDC Serial: High-speed UTF-8 bridge to "病历键盘助手.exe" for Mode 1 (PASTE or TYPE,
+ *      selected solely in the Clinical Workstation HTML; 100% compatible with Microsoft Pinyin/Sogou/Win11 Notepad).
  *   3. USB-HID Keyboard: Pure raw 8-byte Alt+GBK Keypad fallback for Mode 2 (locked-down PCs banning .exe).
  *
- * Only Mode 1 (AUTO:) and Mode 2 (GBK:) are exposed, keeping operation simple and rock-solid.
+ * RGB LED (GPIO 48):
+ *   - Disconnected: gentle red breathing
+ *   - On BLE connect: 5s gentle green breathing
+ *   - After 5s connected (including while typing/sending): completely OFF
  */
 
 #include <Arduino.h>
@@ -22,6 +25,7 @@
 #include "msc_disk.h"
 
 static constexpr uint8_t RGB_LED_PIN = 48;
+static constexpr uint32_t CONNECTED_GREEN_BREATH_MS = 5000;
 static constexpr size_t MAX_PAYLOAD_BYTES = 65536;
 
 // Raw USB HID Usage IDs (Keyboard/Keypad Page 0x07)
@@ -52,12 +56,6 @@ struct TimingConfig {
   uint16_t enterMs = 150;
 };
 
-enum LedMode : uint8_t {
-  LED_IDLE = 0,
-  LED_CONNECTED = 1,
-  LED_TYPING = 2
-};
-
 enum JobResult : uint8_t {
   JOB_OK = 0,
   JOB_ABORTED = 1,
@@ -74,11 +72,11 @@ static BLECharacteristic gTxChr;
 static SemaphoreHandle_t gMutex = nullptr;
 
 static volatile bool gBleConnected = false;
+static volatile uint32_t gConnectedAtMs = 0;
+static volatile bool gLedOffApplied = false;
 static volatile bool gLedKnown = false;
 static volatile bool gNumLockOn = false;
 static volatile bool gAbortRequested = false;
-static volatile LedMode gLedMode = LED_IDLE;
-static volatile bool gErrorFlashPending = false;
 
 static volatile uint32_t gHelperOkId = 0xFFFFFFFFu;
 static volatile uint32_t gHelperErrId = 0xFFFFFFFFu;
@@ -173,45 +171,38 @@ static void setRgb(uint8_t r, uint8_t g, uint8_t b) {
   rgbLedWrite(RGB_LED_PIN, r, g, b);
 }
 
-static void flashErrorLed() {
-  for (int i = 0; i < 3; ++i) {
-    setRgb(60, 0, 0);
-    delay(120);
-    setRgb(0, 0, 0);
-    delay(100);
-  }
-}
-
+// LED behavior:
+//   - Disconnected: gentle red breathing
+//   - Just connected: 5 seconds gentle green breathing
+//   - After 5s connected (including while typing/sending): completely OFF (no steady light, no blinking)
 static void updateStatusLed() {
   static uint32_t lastUpdate = 0;
-  static bool cyanOn = false;
   uint32_t now = millis();
 
-  if (gErrorFlashPending) {
-    gErrorFlashPending = false;
-    flashErrorLed();
-    lastUpdate = 0;
-  }
-
-  LedMode mode = gLedMode;
-  if (mode == LED_TYPING) {
-    if (now - lastUpdate >= 140) {
-      lastUpdate = now;
-      cyanOn = !cyanOn;
-      setRgb(0, cyanOn ? 38 : 0, cyanOn ? 38 : 0);
-    }
-  } else if (mode == LED_CONNECTED) {
-    if (now - lastUpdate >= 200 || lastUpdate == 0) {
-      lastUpdate = now;
-      setRgb(0, 26, 0);
-    }
-  } else {
+  if (!gBleConnected) {
+    gLedOffApplied = false;
     if (now - lastUpdate >= 30) {
       lastUpdate = now;
-      float phase = (now % 2600) * (2.0f * 3.1415926f / 2600.0f);
-      uint8_t blue = static_cast<uint8_t>(2.0f + 13.0f * (1.0f - cosf(phase)));
-      setRgb(0, 0, blue);
+      float phase = (now % 2400) * (2.0f * 3.1415926f / 2400.0f);
+      uint8_t red = static_cast<uint8_t>(2.0f + 14.0f * (1.0f - cosf(phase)));
+      setRgb(red, 0, 0);
     }
+    return;
+  }
+
+  int32_t elapsedSigned = static_cast<int32_t>(now - gConnectedAtMs);
+  uint32_t elapsed = (elapsedSigned < 0) ? 0u : static_cast<uint32_t>(elapsedSigned);
+  if (elapsed < CONNECTED_GREEN_BREATH_MS) {
+    gLedOffApplied = false;
+    if (now - lastUpdate >= 30) {
+      lastUpdate = now;
+      float phase = (elapsed % 1666) * (2.0f * 3.1415926f / 1666.0f);
+      uint8_t green = static_cast<uint8_t>(2.0f + 16.0f * (1.0f - cosf(phase)));
+      setRgb(0, green, 0);
+    }
+  } else if (!gLedOffApplied) {
+    setRgb(0, 0, 0);
+    gLedOffApplied = true;
   }
 }
 
@@ -219,7 +210,7 @@ static void updateStatusLed() {
 
 static void processHostLine(Stream &port, const String &line) {
   if (line == "PING") {
-    port.print("PONG:CLINICAL-HID-V4\n");
+    port.print("PONG:CLINICAL-HID-V5\n");
     return;
   }
   if (line.startsWith("HELPER_OK:")) {
@@ -276,12 +267,12 @@ static void writeLineToPort(Stream &port, const std::string &line) {
   }
 }
 
-static JobResult executeHelperBridgeMode(uint32_t msgId, const std::string &utf8) {
+static JobResult executeHelperBridgeMode(uint32_t msgId, const std::string &utf8, bool unicodeType) {
   if (utf8.empty()) return JOB_OK;
   std::string b64 = encodeBase64(reinterpret_cast<const uint8_t *>(utf8.data()), utf8.size());
   if (b64.empty()) return JOB_ERR;
 
-  std::string line = "PASTE:";
+  std::string line = unicodeType ? "TYPE:" : "PASTE:";
   line += std::to_string(msgId);
   line += ":";
   line += b64;
@@ -297,8 +288,10 @@ static JobResult executeHelperBridgeMode(uint32_t msgId, const std::string &utf8
   writeLineToPort(Serial, line);
   Serial.flush();
 
+  uint32_t waitMs = unicodeType ? (3500u + static_cast<uint32_t>(utf8.size() * 12u)) : 3500u;
+  if (waitMs > 30000u) waitMs = 30000u;
   uint32_t start = millis();
-  while (millis() - start < 3500) {
+  while (millis() - start < waitMs) {
     if (gAbortRequested) return JOB_ABORTED;
     pollHostSerial();
     updateStatusLed();
@@ -486,7 +479,6 @@ static void handleBlePacket(const uint8_t *data, size_t len) {
       xSemaphoreGive(gMutex);
       sendTxNotify("ACK:CFG");
     } else {
-      gErrorFlashPending = true;
       sendTxNotify("ERR:CFG");
     }
     return;
@@ -495,13 +487,13 @@ static void handleBlePacket(const uint8_t *data, size_t len) {
   if (len >= 6 && data[0] == 'P' && data[1] == ':') {
     const char *p = reinterpret_cast<const char *>(data);
     const char *c1 = static_cast<const char *>(memchr(p + 2, ':', len - 2));
-    if (!c1) { gErrorFlashPending = true; sendTxNotify("ERR:PKT"); return; }
+    if (!c1) { sendTxNotify("ERR:PKT"); return; }
     size_t off1 = static_cast<size_t>(c1 - p);
     const char *slash = static_cast<const char *>(memchr(c1 + 1, '/', len - off1 - 1));
-    if (!slash) { gErrorFlashPending = true; sendTxNotify("ERR:PKT"); return; }
+    if (!slash) { sendTxNotify("ERR:PKT"); return; }
     size_t offSlash = static_cast<size_t>(slash - p);
     const char *c2 = static_cast<const char *>(memchr(slash + 1, ':', len - offSlash - 1));
-    if (!c2) { gErrorFlashPending = true; sendTxNotify("ERR:PKT"); return; }
+    if (!c2) { sendTxNotify("ERR:PKT"); return; }
 
     uint32_t msgId = static_cast<uint32_t>(strtoul(p + 2, nullptr, 10));
     uint32_t seq   = static_cast<uint32_t>(strtoul(c1 + 1, nullptr, 10));
@@ -509,7 +501,7 @@ static void handleBlePacket(const uint8_t *data, size_t len) {
     const char *chunkPtr = c2 + 1;
     size_t chunkLen = len - static_cast<size_t>(chunkPtr - p);
 
-    if (total == 0 || seq >= total) { gErrorFlashPending = true; sendTxNotify("ERR:SEQ"); return; }
+    if (total == 0 || seq >= total) { sendTxNotify("ERR:SEQ"); return; }
 
     bool ok = true;
     xSemaphoreTake(gMutex, portMAX_DELAY);
@@ -532,7 +524,7 @@ static void handleBlePacket(const uint8_t *data, size_t len) {
     }
     xSemaphoreGive(gMutex);
 
-    if (!ok) { gErrorFlashPending = true; sendTxNotify("ERR:SEQ"); }
+    if (!ok) sendTxNotify("ERR:SEQ");
     return;
   }
 
@@ -540,7 +532,6 @@ static void handleBlePacket(const uint8_t *data, size_t len) {
     std::string s(reinterpret_cast<const char *>(data + 2), len - 2);
     unsigned long msgId = 0, totalChunks = 0, totalBytes = 0, expectedCrc = 0;
     if (sscanf(s.c_str(), "%lu:%lu:%lu:%lx", &msgId, &totalChunks, &totalBytes, &expectedCrc) != 4) {
-      gErrorFlashPending = true;
       sendTxNotify("ERR:END");
       return;
     }
@@ -565,12 +556,12 @@ static void handleBlePacket(const uint8_t *data, size_t len) {
     xSemaphoreGive(gMutex);
 
     if (ok) sendTxNotify(String("ACK:RX:") + String(msgId));
-    else if (busy) { gErrorFlashPending = true; sendTxNotify("ERR:BUSY"); }
-    else { gErrorFlashPending = true; sendTxNotify("ERR:CHECKSUM"); }
+    else if (busy) sendTxNotify("ERR:BUSY");
+    else sendTxNotify("ERR:CHECKSUM");
     return;
   }
 
-  if ((len > 5 && memcmp(data, "AUTO:", 5) == 0) ||
+  if ((len > 5 && (memcmp(data, "AUTO:", 5) == 0 || memcmp(data, "TYPE:", 5) == 0)) ||
       (len > 4 && (memcmp(data, "GBK:", 4) == 0 || memcmp(data, "RAW:", 4) == 0))) {
     bool queued = false;
     xSemaphoreTake(gMutex, portMAX_DELAY);
@@ -580,7 +571,6 @@ static void handleBlePacket(const uint8_t *data, size_t len) {
     return;
   }
 
-  gErrorFlashPending = true;
   sendTxNotify("ERR:UNKNOWN");
 }
 
@@ -589,7 +579,7 @@ static void handleBlePacket(const uint8_t *data, size_t len) {
 void setup() {
   Serial.begin(115200);
   gMutex = xSemaphoreCreateMutex();
-  setRgb(0, 0, 12);
+  setRgb(10, 0, 0); // Start immediately in red breathing (unconnected)
 
   // 3-in-1 USB Composite Device: Read-Only U-Disk (MSC) + USB-CDC Serial + USB-HID Keyboard
   USB.PID(0x1003);
@@ -619,7 +609,6 @@ void setup() {
   BTStatus st = BLE.begin("Clinical-Workstation-HID");
   if (!st) {
     Serial.printf("BLE.begin failed: %s\n", st.toString());
-    flashErrorLed();
     return;
   }
   BLE.setMTU(256);
@@ -627,27 +616,28 @@ void setup() {
   gServer = BLE.createServer();
   gServer.onConnect([](BLEServer s, const BLEConnInfo &conn) {
     (void)s;
+    gConnectedAtMs = millis();
+    gLedOffApplied = false;
     gBleConnected = true;
-    gLedMode = LED_CONNECTED;
     Serial.printf("BLE connected: %s (MTU %u)\n", conn.getAddress().toString().c_str(), conn.getMTU());
   });
   gServer.onDisconnect([](BLEServer s, const BLEConnInfo &conn, uint8_t reason) {
     (void)s; (void)conn; (void)reason;
     gBleConnected = false;
+    gLedOffApplied = false;
     gAbortRequested = true;
     xSemaphoreTake(gMutex, portMAX_DELAY);
     gRxActive = false;
     gRxBuffer.clear();
     xSemaphoreGive(gMutex);
     releaseAllRaw();
-    gLedMode = LED_IDLE;
     BLE.startAdvertising();
   });
 
   BLEService svc = gServer.createService(NUS_SERVICE_UUID);
   gRxChr = svc.createCharacteristic(NUS_RX_CHAR_UUID, BLEProperty::Write | BLEProperty::WriteNR, BLEPermission::WriteOpen);
   gTxChr = svc.createCharacteristic(NUS_TX_CHAR_UUID, BLEProperty::Read | BLEProperty::Notify, BLEPermission::ReadOpen);
-  gTxChr.setValue("READY:V4");
+  gTxChr.setValue("READY:V5");
 
   gRxChr.onWrite([](BLECharacteristic c, const BLEConnInfo &conn) {
     (void)conn;
@@ -656,12 +646,12 @@ void setup() {
     if (raw && len > 0) handleBlePacket(raw, len);
   });
 
-  if (!gServer.start()) { flashErrorLed(); return; }
+  if (!gServer.start()) return;
   BLEAdvertising adv = BLE.getAdvertising();
   adv.addServiceUUID(NUS_SERVICE_UUID);
-  if (!adv.start()) { flashErrorLed(); return; }
+  if (!adv.start()) return;
 
-  Serial.println("Clinical-Workstation-HID v4 ready (3-in-1 USB-MSC + USB-CDC + USB-HID).");
+  Serial.println("Clinical-Workstation-HID v5 ready (3-in-1 MSC+CDC+HID, Red/5s-Green/Off LED).");
 }
 
 void loop() {
@@ -684,16 +674,16 @@ void loop() {
   xSemaphoreGive(gMutex);
 
   if (hasJob) {
-    gLedMode = LED_TYPING;
     JobResult res = JOB_ERR;
     if (payload.size() >= 5 && memcmp(payload.data(), "AUTO:", 5) == 0) {
-      res = executeHelperBridgeMode(msgId, payload.substr(5));
+      res = executeHelperBridgeMode(msgId, payload.substr(5), false);
+    } else if (payload.size() >= 5 && memcmp(payload.data(), "TYPE:", 5) == 0) {
+      res = executeHelperBridgeMode(msgId, payload.substr(5), true);
     } else if (payload.size() >= 4 && (memcmp(payload.data(), "GBK:", 4) == 0 || memcmp(payload.data(), "RAW:", 4) == 0)) {
       res = executeGbkAltNumpadMode(payload.substr(4), cfg);
     }
 
     releaseAllRaw();
-    gLedMode = gBleConnected ? LED_CONNECTED : LED_IDLE;
 
     if (res == JOB_ABORTED || gAbortRequested) {
       gAbortRequested = false;
@@ -701,10 +691,8 @@ void loop() {
     } else if (res == JOB_OK) {
       sendTxNotify(String("DONE:") + String(msgId));
     } else if (res == JOB_NO_HELPER) {
-      gErrorFlashPending = true;
       sendTxNotify("ERR:NO_HELPER");
     } else {
-      gErrorFlashPending = true;
       sendTxNotify(String("ERR:EXEC:") + String(msgId));
     }
   }

@@ -34,11 +34,15 @@
 #hidProgress{margin-top:12px}
 
 .hid-modes{display:grid;grid-template-columns:1fr;gap:10px}
+.hid-mode-group{display:grid;grid-template-columns:1fr;gap:8px}
 .hid-mode-card{display:flex!important;align-items:flex-start;gap:10px;margin:0!important;padding:12px 14px;border:1px solid var(--line,#e3e8ec);border-radius:10px;background:#fafcfb;cursor:pointer}
 .hid-mode-card:hover{border-color:#94c680;background:#f5fbf2}
 .hid-mode-card input[type=radio]{width:18px;height:18px;min-height:0;margin:2px 0 0;accent-color:#45af2a;flex-shrink:0}
 .hid-mode-card strong{display:block;font-size:14px;color:var(--ink,#202b35);line-height:1.5}
 .hid-mode-card small{display:block;text-align:left!important;margin-top:4px!important;font-size:12px;color:var(--muted,#626f7c);line-height:1.6}
+.hid-sub-check{display:flex!important;align-items:center;gap:8px;margin:0!important;padding:9px 14px;border:1px dashed #c8d8c2;border-radius:8px;background:#f7fbf5;font-size:13px;color:var(--ink,#202b35);line-height:1.5;cursor:pointer}
+.hid-sub-check[hidden]{display:none!important}
+.hid-sub-check input[type=checkbox]{width:16px;height:16px;min-height:0;margin:0;accent-color:#45af2a;flex-shrink:0}
 
 .hid-presets{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
 .hid-presets button{min-height:38px;padding:6px 12px;font-size:13px}
