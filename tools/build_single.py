@@ -23,7 +23,7 @@ html=re.sub(r'<link[^>]+>','',html)
 icon=base64.b64encode((dist/'icons/icon.svg').read_bytes()).decode()
 html=html.replace('</head>','<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,'+icon+'"></head>')
 html=re.sub(r'<script[^>]+src="[^"]+"[^>]*></script>','',html)
-html=html.replace('</head>','<style>'+(dist/'app.css').read_text('utf-8')+'\n'+(dist/'medication/hospital-drugs.css').read_text('utf-8')+'\n#packGate{max-width:560px;width:calc(100% - 32px);padding:28px;border:0;border-radius:16px}#packGate::backdrop{background:#e8eee8}#packFile{max-width:100%;margin:16px 0}#packMessage{overflow-wrap:anywhere}</style></head>')
+html=html.replace('</head>','<style>'+(dist/'app.css').read_text('utf-8')+'\n'+(dist/'medication/hospital-drugs.css').read_text('utf-8')+'\n'+(dist/'hid-keyboard.css').read_text('utf-8')+'\n#packGate{max-width:560px;width:calc(100% - 32px);padding:28px;border:0;border-radius:16px}#packGate::backdrop{background:#e8eee8}#packFile{max-width:100%;margin:16px 0}#packMessage{overflow-wrap:anywhere}</style></head>')
 gate='''<dialog id="packGate" aria-labelledby="packTitle"><h1 id="packTitle">导入离线临床资料</h1><p>主程序已完整保存在本网页，无需联网。请选择配套的“临床资料.clinicalpack”。资料分块校验后即可查阅。</p><label for="packFile">选择离线数据包</label><input id="packFile" type="file" accept=".clinicalpack,application/octet-stream"><p><label><input id="packSave" type="checkbox" checked> 尝试保存在本机，下次直接使用</label></p><p>若浏览器不允许保存，下次重新选择数据包即可。请始终保留原数据包；资料不会上传。</p><p id="packMessage" role="status" aria-live="polite">正在检查本机保存状态…</p></dialog>'''
 gate=gate.replace('accept=".clinicalpack,application/octet-stream"','accept="*/*"')
 html=html.replace('<noscript>',gate+'<noscript>')
@@ -35,7 +35,7 @@ adapter=(root/'single-pack.js').read_text('utf-8').replace('__INDEX_SHA__',hashl
 medicine_scripts=[(dist/f).read_text('utf-8') for f in ['medication/core.js','medication/crypto.js','vendor/pinyin-pro.js','medication/seed.js','medication/hospital-drugs.js']]
 excel_source=json.dumps((dist/'vendor/xlsx.full.min.js').read_text('utf-8'),ensure_ascii=False).replace('</script','<\\/script')
 excel_tag='<script id="hospitalExcelSource" type="application/json">'+excel_source+'</script>'
-scripts=[(dist/'ie-guard.js').read_text('utf-8'),(dist/'db.js').read_text('utf-8'),(dist/'search-core.js').read_text('utf-8'),adapter,portable,*medicine_scripts,(dist/'flowchart.js').read_text('utf-8'),app]
+scripts=[(dist/'ie-guard.js').read_text('utf-8'),(dist/'db.js').read_text('utf-8'),(dist/'search-core.js').read_text('utf-8'),adapter,portable,*medicine_scripts,(dist/'flowchart.js').read_text('utf-8'),(dist/'hid-keyboard.js').read_text('utf-8'),app]
 html=html.replace('</body>', excel_tag+''.join('<script>'+s.replace('</script','<\\/script')+'</script>' for s in scripts)+'</body>')
 (out/'临床工作站.html').write_bytes(html.encode('utf-8'))
 print(json.dumps({'headers':len(headers),'chunks':len(bodies),'htmlBytes':(out/'临床工作站.html').stat().st_size,'packBytes':pack.stat().st_size},ensure_ascii=False))

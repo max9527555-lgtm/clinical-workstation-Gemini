@@ -7,3 +7,5 @@ reports/test-downloads/
 node_modules/
 /offline/
 /_site/
+firmware/esp32s3-hid/build/
+firmware/esp32s3-hid/.tmp/

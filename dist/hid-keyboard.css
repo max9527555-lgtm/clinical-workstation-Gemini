@@ -1,0 +1,64 @@
+/* Clinical Workstation ESP32-S3 BLE-to-USB-HID Keyboard panel styles */
+.hid-pill{display:inline-flex;align-items:center;gap:7px;min-height:36px;padding:6px 12px;font-size:13px;border-radius:999px;white-space:nowrap;flex-shrink:0}
+.hid-dot,.hid-nav-dot{width:8px;height:8px;border-radius:50%;background:#9aa6b2;display:inline-block;flex-shrink:0}
+.hid-pill[data-state="connected"] .hid-dot,.hid-nav-dot[data-state="connected"]{background:#45af2a}
+.hid-pill[data-state="sending"] .hid-dot,.hid-nav-dot[data-state="sending"]{background:#0ea5a4;animation:hidPulse .9s ease-in-out infinite}
+.hid-pill[data-state="connected"]{border-color:#94c680;background:#eef8e9;color:#286a19;font-weight:600}
+.hid-pill[data-state="sending"]{border-color:#0ea5a4;background:#ecfeff;color:#0f766e;font-weight:600}
+.hid-nav-dot{margin-left:auto}
+@keyframes hidPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.82)}}
+
+.field-actions{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;flex-shrink:0}
+.field-send{min-height:30px;padding:4px 10px;font-size:12px;border-radius:6px;border:1px solid #b9dfb0;background:#f4fbf1;color:#286a19;white-space:nowrap;flex-shrink:0}
+.field-send:hover{border-color:#45af2a;background:#e5f6df;color:#1d4f12}
+
+#hidDialog{width:min(680px,calc(100% - 24px));max-width:680px;max-height:90vh;max-height:90dvh;overflow:auto;padding:0 24px 24px;border:1px solid var(--line,#e3e8ec);border-radius:14px;-webkit-overflow-scrolling:touch}
+#hidDialog::backdrop{background:#14263365}
+.hid-dialog-head{position:sticky;top:0;z-index:2;background:#fff;margin:0 -24px 12px;padding:16px 24px 14px;border-bottom:1px solid var(--line,#e3e8ec);display:flex;align-items:center;justify-content:space-between;gap:12px}
+.hid-dialog-head>div{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.hid-dialog-head h2{margin:0;font-size:18px}
+#hidCloseBtn{flex-shrink:0;white-space:nowrap}
+.hid-badge{display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:#f1f4f6;color:#5c6a76;border:1px solid #dbe2e8}
+.hid-badge[data-state="connected"]{background:#eef8e9;color:#286a19;border-color:#b9dfb0}
+.hid-badge[data-state="sending"]{background:#ecfeff;color:#0f766e;border-color:#99f6e4}
+.hid-compat-note{margin:12px 0!important}
+.hid-section{padding:16px 0;border-bottom:1px solid var(--line,#e3e8ec)}
+.hid-section:last-child{border-bottom:0;padding-bottom:4px}
+.hid-section h3{font-size:15px;color:var(--accent,#286a19);margin:0 0 10px}
+.hid-section .actions{margin-top:10px}
+#hidDialog .primary{width:auto}
+.hid-danger{color:#b91c1c;border-color:#f5b5b5;background:#fff5f5}
+.hid-danger:hover{background:#fee2e2;border-color:#dc2626}
+#hidProgress{margin-top:12px}
+
+.hid-modes{display:grid;grid-template-columns:1fr;gap:10px}
+.hid-mode-card{display:flex!important;align-items:flex-start;gap:10px;margin:0!important;padding:12px 14px;border:1px solid var(--line,#e3e8ec);border-radius:10px;background:#fafcfb;cursor:pointer}
+.hid-mode-card:hover{border-color:#94c680;background:#f5fbf2}
+.hid-mode-card input[type=radio]{width:18px;height:18px;min-height:0;margin:2px 0 0;accent-color:#45af2a;flex-shrink:0}
+.hid-mode-card strong{display:block;font-size:14px;color:var(--ink,#202b35);line-height:1.5}
+.hid-mode-card small{display:block;text-align:left!important;margin-top:4px!important;font-size:12px;color:var(--muted,#626f7c);line-height:1.6}
+
+.hid-presets{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+.hid-presets button{min-height:38px;padding:6px 12px;font-size:13px}
+.hid-presets button.active{background:#eef8e9;border-color:#45af2a;color:#286a19;font-weight:600}
+
+.hid-sliders{display:grid;grid-template-columns:1fr;gap:12px}
+.hid-slider-row{background:#fafcfb;border:1px solid var(--line,#e3e8ec);border-radius:8px;padding:10px 12px}
+.hid-slider-meta{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px}
+.hid-slider-meta label{margin:0!important;font-size:13px;color:var(--ink,#202b35)}
+.hid-slider-meta span{font-size:13px;font-weight:600;color:var(--accent,#286a19);white-space:nowrap}
+.hid-slider-row input[type=range]{width:100%;min-height:28px;padding:0;border:0;accent-color:#45af2a;cursor:pointer}
+
+#hidQuickText{min-height:110px;border-radius:8px;font-size:15px}
+
+@media(max-width:720px){
+ .hid-pill{padding:6px 9px;font-size:12px}
+ #hidDialog{width:calc(100% - 16px);padding:0 16px 18px;max-height:92vh;max-height:92dvh}
+ .hid-dialog-head{margin:0 -16px 10px;padding:14px 16px 12px}
+ .hid-presets button{flex:1 1 auto;text-align:center}
+}
+@media(max-width:460px){
+ .hid-top-text{display:none}
+ .hid-pill{padding:6px 10px;gap:5px}
+ .hid-pill::before{content:"⌨";font-size:14px}
+}

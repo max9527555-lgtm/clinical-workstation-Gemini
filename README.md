@@ -116,3 +116,44 @@ Windows7真实109浏览器、苹果／安卓真机、真实打印机、医院组
   - 针对 Win7/10/11（Chrome/Edge 109+）、Android Chrome、iOS Safari/Chrome 优化 `320px`、`390px`、`768px`、`1366×768`、`1920×1080` 等显示比例；移动端输入框保持 `16px` 防止 iOS Safari 聚焦自动缩放，并适配 `100dvh` 与安全区（`safe-area-inset-*`）。
   - 新增纯 ES5 `dist/ie-guard.js`，在旧版 IE 浏览器中打开时直接展示清晰中文引导页，避免白屏或脚本报错（IE 无法运行 PWA + IndexedDB + WebCrypto 加密架构，Win7 请使用 Chrome 109 / Edge 109 及以上版本）。
 - **配套离线产物**：已通过 `python tools/build_single.py` 生成完整独立单文件 `offline/临床工作站.html` 与 `offline/临床资料.clinicalpack`（内含全部 UI/UX 优化、急救流程图渲染器、IE 提示与药品加密组件）。
+
+## 病历硬件键盘（ESP32-S3-N16R8 蓝牙转 USB HID，2026年12月7日）
+
+新增基于 ESP32-S3-N16R8（双 Type-C 口版）的蓝牙转 USB HID 模拟键盘模块，可在手机或电脑浏览器中一键将临床工作站的病历正文、体格检查、医嘱、宣教话术或语音转文字内容直接上屏至医院 HIS/EMR 电脑，医院电脑端**无需安装任何驱动或软件**。
+
+### 1. 硬件接线说明
+- **右侧 Type-C 口（CH340 串口 / UART0）**：仅用于烧录固件与查看串口调试日志（115200 bps），**不要**把该口当键盘插医院电脑。
+- **左侧 Type-C 口（原生 USB-OTG）**：直接插到医院 Windows 电脑 USB 口，免驱识别为标准 USB HID 键盘（`Clinical Workstation HID`）。
+- **板载 RGB 状态灯（GPIO 48）**：
+  - **微弱蓝色呼吸**：待机未连接蓝牙，正在广播 `Clinical-Workstation-HID`。
+  - **常亮绿色**：蓝牙已连接，等待接收病历内容。
+  - **青色闪烁**：正在向医院电脑执行键盘/剪贴板输出。
+  - **红色快闪 3 次**：收到异常指令、校验失败或执行异常。
+
+### 2. 固件目录与编译烧录（统一位于 `D:\Codex`）
+- 固件工程：`firmware/esp32s3-hid/esp32s3-hid.ino` 与完整 Unicode→GBK 映射表 `firmware/esp32s3-hid/gbk_table.h`（21,791 条完整 BMP GBK 汉字与全角标点映射）。
+- 本机编译环境：`D:\Codex\tools\arduino-cli\arduino-cli.exe`（配置 `D:\Codex\tools\arduino-cli\arduino-cli.yaml`，核心 `esp32:esp32 4.0.0`）。
+- 实测有效 FQBN（对应 16MB Flash、OPI PSRAM、TinyUSB USB-OTG HID、关闭开机 CDC）：
+  ```
+  esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,USBMode=default,CDCOnBoot=default,PartitionScheme=app3M_fat9M_16MB
+  ```
+  > 注：`esp32:esp32 4.0.0` 中 TinyUSB USB-OTG 模式选项值为 `USBMode=default`，禁用开机 CDC 选项值为 `CDCOnBoot=default`。
+
+### 3. 网页端使用方法与双模式说明
+1. 在桌面版或安卓版 Chrome / Edge（通过 HTTPS 网页版或 `localhost` 打开）点击顶栏 **「连接病历键盘」** 或侧边栏 **「病历硬件键盘」**，选择蓝牙设备 `Clinical-Workstation-HID`。
+2. 在医院电脑 HIS/EMR 病历框内点好输入光标，回到工作站点击任意病历详情顶栏或段落旁的 **「发送到病历电脑」**（或在硬件键盘面板底部的快捷/语音转文字发送区粘贴或语音输入后发送）。
+3. 前端会自动同步最新延迟参数，并将长段病历按每包 **≤ 180 字节** 进行 BLE 分片与 CRC-32 结束校验，防止蓝牙丢包截断。
+4. **双输入模式**：
+   - **模式 1（默认推荐 · 剪贴板整段极速粘贴 `CLIP:`）**：适用于允许 `Win+R` 与 PowerShell 的 Windows 10/11 电脑；固件自动关闭 CapsLock 并将长段正文按 UTF-8 字符边界分段（每段运行框命令严格 ≤ 247 字符，规避 Windows `Win+R` 259 字符硬上限），先清空剪贴板再写入 UTF-8 原文并 `Ctrl+V` 粘贴。若医院电脑运行中文输入法拦截 `Win+R` 或使用无 `Set-Clipboard` 的旧版 Win7，请切换到模式 2。
+   - **模式 2（严苛内网兜底 · 纯键盘逐字输入 `RAW:`）**：适用于组策略禁用 `Win+R` 和 PowerShell 的医院内网电脑及 Win7 电脑；输出前自动读取主机 LED 状态并强制开启 `NumLock`、关闭 `CapsLock`，中文与全角标点严格使用专用小键盘键码 `KEY_KP_0`～`KEY_KP_9` 配合 `KEY_LEFT_ALT` 输入 GBK 十进制内码（不补前导零），彻底绕过中文输入法。
+   - **浏览器限制提示**：Web Bluetooth 需要安全上下文（HTTPS 或 `localhost`）且支持桌面/安卓 Chrome 与 Edge；苹果 iOS Safari 及 `file://` 本地文件打开不支持原生 Web Bluetooth，页面会自动提示且不影响原有临床查阅功能。
+
+### 4. 三档老旧 HIS/EMR 防丢字速度预设（自动保存至 `localStorage`）
+
+| 预设档位 | 按键按下/弹起 (`15~80ms`) | 单字上屏等待 (`20~120ms`) | 换行额外停顿 (`50~400ms`) | `Win+R` 等待 (`400~1500ms`) | 剪贴板就绪等待 (`600~2500ms`) | 适用场景 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **安全稳妥（默认）** | `30 ms` | `40 ms` | `150 ms` | `800 ms` | `1200 ms` | 绝大多数医院门诊/住院工作站 |
+| **极慢老旧机（翻倍）** | `60 ms` | `80 ms` | `300 ms` | `1500 ms` | `2400 ms` | 卡顿明显的 Win7 老旧 HIS/EMR 终端 |
+| **普通办公机** | `20 ms` | `25 ms` | `80 ms` | `500 ms` | `800 ms` | 响应较快的现代 Win10/11 电脑 |
+
+也可通过面板内 5 个滑块手动微调，每次发送数据时都会通过 `CFG:` 指令自动下发到开发板即时生效。
