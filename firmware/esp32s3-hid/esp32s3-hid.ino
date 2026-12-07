@@ -1,10 +1,15 @@
 /*
- * Clinical Workstation ESP32-S3-N16R8 BLE-to-USB-HID Keyboard Firmware
+ * Clinical Workstation ESP32-S3-N16R8 Pure USB-HID Alt+Numpad Keyboard Firmware
+ *
+ * Zero PowerShell, zero Win+R, zero PC software required. Works across Win7 / Win10 / Win11.
+ * Every printable character (Chinese, fullwidth punctuation, AND ASCII letters/digits/symbols)
+ * is typed via pure USB HID Left-Alt + Keypad decimal codes (HID Usage 0x59..0x62),
+ * completely bypassing Chinese IMEs (Microsoft Pinyin / Sogou) and CapsLock!
  *
  * Hardware:
  *   - Target: ESP32-S3-N16R8 (Dual Type-C board)
  *   - Right USB (CH340 UART0): Firmware flashing & Serial debug (115200)
- *   - Left USB (Native USB-OTG): Plugs into hospital Windows PC as driverless USB HID Keyboard
+ *   - Left USB (Native USB-OTG): Plugs into Windows PC as driverless USB HID Keyboard
  *   - Onboard RGB LED: GPIO 48 (WS2812)
  *
  * BLE Service (Nordic UART Service):
@@ -14,50 +19,63 @@
  *   - TX (Read / Notify):   6e400003-b5a3-f393-e0a9-e50e24dcca9e
  *
  * Protocol:
- *   - CFG:<keyMs>,<charMs>,<enterMs>,<winRMs>,<clipMs>
+ *   - CFG:<keyMs>,<charMs>,<enterMs>
  *   - P:<msgId>:<seq>/<total>:<chunkBytes>   (each BLE packet <= 180 bytes)
  *   - E:<msgId>:<totalChunks>:<totalBytes>:<crc32Hex>
  *   - ABORT
  *   - Reassembled payload:
- *       CLIP:<base64_utf8>   (Mode 1: Win+R PowerShell Set-Clipboard + Ctrl+V, auto-chunked <= 259 chars)
- *       RAW:<utf8_text>      (Mode 2: Pure USB HID + GBK Alt+Keypad decimal codes with forced NumLock)
+ *       GBK:<utf8_text>   (Alt + GBK decimal for non-ASCII, Alt + ASCII decimal for ASCII -> Win7/10/11 HIS/Chrome/Win32)
+ *       UNI:<utf8_text>   (Alt + Unicode decimal for non-ASCII, Alt + ASCII decimal for ASCII -> Win11 Notepad/Word/RichEdit)
  */
 
 #include <Arduino.h>
 #include <BLE.h>
 #include <USB.h>
 #include <USBHIDKeyboard.h>
-#include <mbedtls/base64.h>
 #include <math.h>
 #include <string>
-#include <vector>
 #include "gbk_table.h"
 
 static constexpr uint8_t RGB_LED_PIN = 48;
 static constexpr size_t MAX_PAYLOAD_BYTES = 65536;
-static constexpr size_t MAX_CLIP_UTF8_SEGMENT = 87;  // 87 UTF-8 bytes -> <=116 Base64 chars -> Win+R command <=247 chars (<259 limit)
+
+// Raw USB HID Usage IDs (Keyboard/Keypad Page 0x07)
+static constexpr uint8_t HID_MOD_LALT = 0x04;
+static constexpr uint8_t HID_ENTER    = 0x28;
+static constexpr uint8_t HID_TAB      = 0x2B;
+static constexpr uint8_t HID_NUMLOCK  = 0x53;
+static constexpr uint8_t KP_HID[10] = {
+  0x62, // Keypad 0
+  0x59, // Keypad 1
+  0x5A, // Keypad 2
+  0x5B, // Keypad 3
+  0x5C, // Keypad 4
+  0x5D, // Keypad 5
+  0x5E, // Keypad 6
+  0x5F, // Keypad 7
+  0x60, // Keypad 8
+  0x61  // Keypad 9
+};
 
 static const BLEUUID NUS_SERVICE_UUID("6e400001-b5a3-f393-e0a9-e50e24dcca9e");
 static const BLEUUID NUS_RX_CHAR_UUID("6e400002-b5a3-f393-e0a9-e50e24dcca9e");
 static const BLEUUID NUS_TX_CHAR_UUID("6e400003-b5a3-f393-e0a9-e50e24dcca9e");
 
-static const uint8_t KP_DIGITS[10] = {
-  KEY_KP_0, KEY_KP_1, KEY_KP_2, KEY_KP_3, KEY_KP_4,
-  KEY_KP_5, KEY_KP_6, KEY_KP_7, KEY_KP_8, KEY_KP_9
-};
-
 struct TimingConfig {
-  uint16_t keyMs   = 30;    // 15 ~ 80ms: key press/release interval
-  uint16_t charMs  = 40;    // 20 ~ 120ms: wait after each char/Hanzi
-  uint16_t enterMs = 150;   // 50 ~ 400ms: extra pause after Enter
-  uint16_t winRMs  = 800;   // 400 ~ 1500ms: wait for Win+R dialog
-  uint16_t clipMs  = 1200;  // 600 ~ 2500ms: wait for PowerShell Set-Clipboard
+  uint16_t keyMs   = 25;   // 10 ~ 80ms: key hold / release interval
+  uint16_t charMs  = 35;   // 15 ~ 120ms: wait after each char/Hanzi commits
+  uint16_t enterMs = 150;  // 50 ~ 400ms: extra pause after Enter
 };
 
 enum LedMode : uint8_t {
   LED_IDLE = 0,
   LED_CONNECTED = 1,
   LED_TYPING = 2
+};
+
+enum InputEncoding : uint8_t {
+  ENC_GBK = 0,
+  ENC_UNICODE = 1
 };
 
 static USBHIDKeyboard Keyboard;
@@ -69,7 +87,6 @@ static SemaphoreHandle_t gMutex = nullptr;
 static volatile bool gBleConnected = false;
 static volatile bool gLedKnown = false;
 static volatile bool gNumLockOn = false;
-static volatile bool gCapsLockOn = false;
 static volatile bool gAbortRequested = false;
 static volatile LedMode gLedMode = LED_IDLE;
 static volatile bool gErrorFlashPending = false;
@@ -161,7 +178,6 @@ static void updateStatusLed() {
   }
 }
 
-// Delay while keeping RGB cyan blink responsive and checking abort flag
 static bool smartDelay(uint32_t ms) {
   uint32_t start = millis();
   while (millis() - start < ms) {
@@ -174,7 +190,34 @@ static bool smartDelay(uint32_t ms) {
   return !gAbortRequested;
 }
 
-// ---- USB HID Keyboard Event & Primitives ----
+// ---- Low-Level Raw USB HID Report Primitives ----
+
+static void sendRawReport(uint8_t modifiers, uint8_t keycode) {
+  KeyReport rep;
+  rep.modifiers = modifiers;
+  rep.reserved = 0;
+  rep.keys[0] = keycode;
+  rep.keys[1] = 0;
+  rep.keys[2] = 0;
+  rep.keys[3] = 0;
+  rep.keys[4] = 0;
+  rep.keys[5] = 0;
+  Keyboard.sendReport(&rep);
+}
+
+static void releaseAllRaw() {
+  sendRawReport(0, 0);
+}
+
+static bool tapRawKey(uint8_t hidKey, uint16_t keyMs) {
+  sendRawReport(0, hidKey);
+  if (!smartDelay(keyMs)) {
+    releaseAllRaw();
+    return false;
+  }
+  releaseAllRaw();
+  return true;
+}
 
 static void onKeyboardLedEvent(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
   (void)arg;
@@ -182,32 +225,20 @@ static void onKeyboardLedEvent(void *arg, esp_event_base_t event_base, int32_t e
   if (event_id == ARDUINO_USB_HID_KEYBOARD_LED_EVENT && event_data != nullptr) {
     auto *data = reinterpret_cast<arduino_usb_hid_keyboard_event_data_t *>(event_data);
     gNumLockOn = (data->numlock != 0);
-    gCapsLockOn = (data->capslock != 0);
     gLedKnown = true;
   }
-}
-
-static bool tapKey(uint8_t keyCode, uint16_t keyMs) {
-  Keyboard.press(keyCode);
-  if (!smartDelay(keyMs)) {
-    Keyboard.releaseAll();
-    return false;
-  }
-  Keyboard.release(keyCode);
-  return true;
 }
 
 static bool ensureNumLockOn(const TimingConfig &cfg) {
   for (int attempt = 0; attempt < 2; ++attempt) {
     if (gLedKnown && gNumLockOn) return true;
     if (!gLedKnown) {
-      // Wait briefly in case host LED report arrives right after enumeration
       if (!smartDelay(80)) return false;
       if (gLedKnown && gNumLockOn) return true;
-      if (!gLedKnown) return true;  // Host has not reported LEDs yet; avoid blind flip
+      if (!gLedKnown) return true;
     }
-    if (!tapKey(KEY_NUM_LOCK, cfg.keyMs)) return false;
-    for (int waitStep = 0; waitStep < 10; ++waitStep) {
+    if (!tapRawKey(HID_NUMLOCK, cfg.keyMs)) return false;
+    for (int waitStep = 0; waitStep < 12; ++waitStep) {
       if (!smartDelay(20)) return false;
       if (gNumLockOn) return true;
     }
@@ -215,90 +246,44 @@ static bool ensureNumLockOn(const TimingConfig &cfg) {
   return true;
 }
 
-static bool ensureCapsLockOff(const TimingConfig &cfg) {
-  if (!gLedKnown || !gCapsLockOn) return true;
-  if (!tapKey(KEY_CAPS_LOCK, cfg.keyMs)) return false;
-  for (int waitStep = 0; waitStep < 10; ++waitStep) {
-    if (!smartDelay(20)) return false;
-    if (!gCapsLockOn) return true;
+// Type any decimal Alt-code strictly using Left Alt + Keypad digits (0x59..0x62), no leading zeros
+static bool typeAltNumpadDecimal(uint32_t code, const TimingConfig &cfg) {
+  if (code == 0) return true;
+
+  uint8_t digits[10];
+  int count = 0;
+  uint32_t v = code;
+  while (v > 0 && count < 10) {
+    digits[count++] = static_cast<uint8_t>(v % 10);
+    v /= 10;
   }
-  return true;
-}
+  if (count == 0) return true;
 
-static bool typeAsciiCommand(const std::string &cmd, const TimingConfig &cfg) {
-  uint16_t gapMs = (cfg.keyMs >= 20) ? (cfg.keyMs / 2) : 10;
-  for (size_t i = 0; i < cmd.size(); ++i) {
-    if (gAbortRequested) {
-      Keyboard.releaseAll();
-      return false;
-    }
-    uint8_t ch = static_cast<uint8_t>(cmd[i]);
-    if (ch < 0x20 || ch > 0x7E) continue;
-    Keyboard.press(ch);
-    if (!smartDelay(cfg.keyMs)) {
-      Keyboard.releaseAll();
-      return false;
-    }
-    Keyboard.release(ch);
-    if (!smartDelay(gapMs)) {
-      Keyboard.releaseAll();
-      return false;
-    }
-  }
-  return true;
-}
-
-// ---- Mode 1: CLIP: Base64 -> Chunked Win+R PowerShell Set-Clipboard + Ctrl+V ----
-
-static std::string encodeBase64(const uint8_t *data, size_t len) {
-  size_t outLen = 0;
-  size_t cap = ((len + 2) / 3) * 4 + 4;
-  std::string out(cap, '\0');
-  if (mbedtls_base64_encode(reinterpret_cast<unsigned char *>(&out[0]), cap, &outLen, data, len) != 0) {
-    return "";
-  }
-  out.resize(outLen);
-  return out;
-}
-
-static bool decodeBase64(const char *b64, size_t b64Len, std::string &out) {
-  size_t needed = 0;
-  int rc = mbedtls_base64_decode(nullptr, 0, &needed, reinterpret_cast<const unsigned char *>(b64), b64Len);
-  if (rc != MBEDTLS_ERR_BASE64_BUFFER_TOO_SMALL && rc != 0) {
+  // 1. Hold Left Alt
+  sendRawReport(HID_MOD_LALT, 0);
+  if (!smartDelay(cfg.keyMs)) {
+    releaseAllRaw();
     return false;
   }
-  if (needed > MAX_PAYLOAD_BYTES) return false;
-  out.assign(needed, '\0');
-  size_t written = 0;
-  if (needed == 0) return true;
-  rc = mbedtls_base64_decode(reinterpret_cast<unsigned char *>(&out[0]), needed, &written,
-                             reinterpret_cast<const unsigned char *>(b64), b64Len);
-  if (rc != 0) return false;
-  out.resize(written);
-  return true;
-}
 
-static std::string normalizeWindowsNewlines(const std::string &in) {
-  std::string out;
-  out.reserve(in.size() + 32);
-  for (size_t i = 0; i < in.size(); ++i) {
-    char c = in[i];
-    if (c == '\r') {
-      out.push_back('\r');
-      if (i + 1 < in.size() && in[i + 1] == '\n') {
-        out.push_back('\n');
-        ++i;
-      } else {
-        out.push_back('\n');
-      }
-    } else if (c == '\n') {
-      out.push_back('\r');
-      out.push_back('\n');
-    } else {
-      out.push_back(c);
+  // 2. Tap each Keypad digit while keeping Left Alt held
+  for (int i = count - 1; i >= 0; --i) {
+    uint8_t kpHid = KP_HID[digits[i]];
+    sendRawReport(HID_MOD_LALT, kpHid);
+    if (!smartDelay(cfg.keyMs)) {
+      releaseAllRaw();
+      return false;
+    }
+    sendRawReport(HID_MOD_LALT, 0);
+    if (!smartDelay(cfg.keyMs)) {
+      releaseAllRaw();
+      return false;
     }
   }
-  return out;
+
+  // 3. Release Left Alt -> Windows commits the character cleanly
+  releaseAllRaw();
+  return smartDelay(cfg.charMs);
 }
 
 static size_t utf8CharLen(uint8_t lead) {
@@ -309,109 +294,18 @@ static size_t utf8CharLen(uint8_t lead) {
   return 1;
 }
 
-static bool executeClipboardSegment(const std::string &segB64, const TimingConfig &cfg) {
-  if (!ensureCapsLockOff(cfg)) return false;
-
-  // Open Win+R Run dialog
-  Keyboard.press(KEY_LEFT_GUI);
-  if (!smartDelay(cfg.keyMs)) { Keyboard.releaseAll(); return false; }
-  Keyboard.press('r');
-  if (!smartDelay(cfg.keyMs)) { Keyboard.releaseAll(); return false; }
-  Keyboard.releaseAll();
-
-  if (!smartDelay(cfg.winRMs)) return false;
-
-  // Pure ASCII command: clear clipboard first, then write UTF-8 decoded from Base64
-  std::string cmd = "powershell -w hidden -c \"Set-Clipboard $null; Set-Clipboard ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('";
-  cmd += segB64;
-  cmd += "')))\"";
-
-  if (!typeAsciiCommand(cmd, cfg)) return false;
-  if (!tapKey(KEY_RETURN, cfg.keyMs)) return false;
-  if (!smartDelay(cfg.clipMs)) return false;
-
-  // Paste with Ctrl+V into the currently focused hospital EMR input box
-  Keyboard.press(KEY_LEFT_CTRL);
-  if (!smartDelay(cfg.keyMs)) { Keyboard.releaseAll(); return false; }
-  Keyboard.press('v');
-  if (!smartDelay(cfg.keyMs)) { Keyboard.releaseAll(); return false; }
-  Keyboard.releaseAll();
-
-  return smartDelay(cfg.enterMs);
-}
-
-static bool executeClipboardMode(const std::string &b64Payload, const TimingConfig &cfg) {
-  if (b64Payload.empty()) return true;
-
-  std::string utf8Raw;
-  if (!decodeBase64(b64Payload.c_str(), b64Payload.size(), utf8Raw)) {
-    return false;
-  }
-  std::string utf8 = normalizeWindowsNewlines(utf8Raw);
-  if (utf8.empty()) return true;
-
-  size_t pos = 0;
-  while (pos < utf8.size()) {
-    if (gAbortRequested) return false;
-    size_t end = pos;
-    while (end < utf8.size()) {
-      size_t clen = utf8CharLen(static_cast<uint8_t>(utf8[end]));
-      if (end + clen > utf8.size()) clen = utf8.size() - end;
-      // Keep \r\n together across segments
-      if (utf8[end] == '\r' && end + 1 < utf8.size() && utf8[end + 1] == '\n') {
-        clen = 2;
-      }
-      if (end > pos && (end - pos + clen) > MAX_CLIP_UTF8_SEGMENT) {
-        break;
-      }
-      end += clen;
-    }
-    if (end == pos) end = pos + 1;
-    std::string segB64 = encodeBase64(reinterpret_cast<const uint8_t *>(utf8.data() + pos), end - pos);
-    if (segB64.empty()) return false;
-    if (!executeClipboardSegment(segB64, cfg)) return false;
-    pos = end;
-  }
-  return true;
-}
-
-// ---- Mode 2: RAW: Pure USB HID + GBK Alt+Keypad ----
-
-static bool typeAltNumpadDecimal(uint16_t gbkCode, const TimingConfig &cfg) {
-  // Convert decimal value without leading zeros
-  uint8_t digits[6];
-  int count = 0;
-  uint16_t v = gbkCode;
-  if (v == 0) return true;
-  while (v > 0 && count < 6) {
-    digits[count++] = static_cast<uint8_t>(v % 10);
-    v /= 10;
-  }
-
-  Keyboard.press(KEY_LEFT_ALT);
-  if (!smartDelay(cfg.keyMs)) { Keyboard.releaseAll(); return false; }
-
-  for (int i = count - 1; i >= 0; --i) {
-    uint8_t kpKey = KP_DIGITS[digits[i]];
-    Keyboard.press(kpKey);
-    if (!smartDelay(cfg.keyMs)) { Keyboard.releaseAll(); return false; }
-    Keyboard.release(kpKey);
-    if (!smartDelay(cfg.keyMs)) { Keyboard.releaseAll(); return false; }
-  }
-
-  Keyboard.release(KEY_LEFT_ALT);
-  return smartDelay(cfg.charMs);
-}
-
-static bool executeRawMode(const std::string &utf8, const TimingConfig &cfg) {
+static bool executeAltNumpadText(const std::string &utf8, InputEncoding encMode, const TimingConfig &cfg) {
   if (!ensureNumLockOn(cfg)) return false;
-  if (!ensureCapsLockOff(cfg)) return false;
+
+  // Clean slate: ensure no modifier keys are held before starting
+  releaseAllRaw();
+  if (!smartDelay(cfg.keyMs)) return false;
 
   size_t i = 0;
   const size_t n = utf8.size();
   while (i < n) {
     if (gAbortRequested) {
-      Keyboard.releaseAll();
+      releaseAllRaw();
       return false;
     }
 
@@ -419,34 +313,32 @@ static bool executeRawMode(const std::string &utf8, const TimingConfig &cfg) {
     if (b0 < 0x80u) {
       ++i;
       if (b0 == '\r') {
-        continue;
+        continue;  // Normalize CRLF -> single Enter
       }
       if (b0 == '\n') {
-        if (!tapKey(KEY_RETURN, cfg.keyMs)) return false;
+        if (!tapRawKey(HID_ENTER, cfg.keyMs)) return false;
         if (!smartDelay(cfg.enterMs)) return false;
         continue;
       }
       if (b0 == '\t') {
-        if (!tapKey(KEY_TAB, cfg.keyMs)) return false;
+        if (!tapRawKey(HID_TAB, cfg.keyMs)) return false;
         if (!smartDelay(cfg.charMs)) return false;
         continue;
       }
       if (b0 >= 0x20u && b0 <= 0x7Eu) {
-        Keyboard.press(b0);
-        if (!smartDelay(cfg.keyMs)) { Keyboard.releaseAll(); return false; }
-        Keyboard.release(b0);
-        if (!smartDelay(cfg.charMs)) return false;
+        // Pure Alt + ASCII decimal code: zero Shift, completely bypasses Chinese IME & CapsLock!
+        if (!typeAltNumpadDecimal(b0, cfg)) return false;
       }
       continue;
     }
 
     // Decode UTF-8 multi-byte codepoint
-    uint32_t cp = 0;
     size_t clen = utf8CharLen(b0);
     if (i + clen > n) {
       ++i;
       continue;
     }
+    uint32_t cp = 0;
     if (clen == 2) {
       cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu);
     } else if (clen == 3) {
@@ -462,13 +354,19 @@ static bool executeRawMode(const std::string &utf8, const TimingConfig &cfg) {
     i += clen;
 
     if (cp >= 0x0080u && cp <= 0xFFFFu) {
-      uint16_t gbk = lookupUnicodeToGbk(static_cast<uint16_t>(cp));
-      if (gbk != 0) {
-        if (!typeAltNumpadDecimal(gbk, cfg)) return false;
+      uint32_t codeToSend = 0;
+      if (encMode == ENC_UNICODE) {
+        codeToSend = cp;
+      } else {
+        codeToSend = lookupUnicodeToGbk(static_cast<uint16_t>(cp));
+      }
+      if (codeToSend != 0) {
+        if (!typeAltNumpadDecimal(codeToSend, cfg)) return false;
       }
     }
   }
-  Keyboard.releaseAll();
+
+  releaseAllRaw();
   return true;
 }
 
@@ -477,7 +375,6 @@ static bool executeRawMode(const std::string &utf8, const TimingConfig &cfg) {
 static void handleBlePacket(const uint8_t *data, size_t len) {
   if (!data || len == 0) return;
 
-  // Strip optional trailing CR/LF on control commands only
   if (len >= 5 && memcmp(data, "ABORT", 5) == 0) {
     gAbortRequested = true;
     xSemaphoreTake(gMutex, portMAX_DELAY);
@@ -490,16 +387,15 @@ static void handleBlePacket(const uint8_t *data, size_t len) {
     return;
   }
 
+  // Config packet: CFG:<keyMs>,<charMs>,<enterMs> (also tolerates extra trailing params)
   if (len >= 4 && memcmp(data, "CFG:", 4) == 0) {
     std::string s(reinterpret_cast<const char *>(data + 4), len - 4);
-    long v1 = 30, v2 = 40, v3 = 150, v4 = 800, v5 = 1200;
-    if (sscanf(s.c_str(), "%ld,%ld,%ld,%ld,%ld", &v1, &v2, &v3, &v4, &v5) == 5) {
+    long v1 = 25, v2 = 35, v3 = 150;
+    if (sscanf(s.c_str(), "%ld,%ld,%ld", &v1, &v2, &v3) >= 3) {
       xSemaphoreTake(gMutex, portMAX_DELAY);
-      gConfig.keyMs   = clampU16(v1, 15, 80);
-      gConfig.charMs  = clampU16(v2, 20, 120);
+      gConfig.keyMs   = clampU16(v1, 10, 80);
+      gConfig.charMs  = clampU16(v2, 15, 120);
       gConfig.enterMs = clampU16(v3, 50, 400);
-      gConfig.winRMs  = clampU16(v4, 400, 1500);
-      gConfig.clipMs  = clampU16(v5, 600, 2500);
       xSemaphoreGive(gMutex);
       sendTxNotify("ACK:CFG");
     } else {
@@ -607,8 +503,8 @@ static void handleBlePacket(const uint8_t *data, size_t len) {
     return;
   }
 
-  // Fallback: direct unfragmented CLIP: or RAW: packet (for debug tools like nRF Connect)
-  if ((len > 5 && memcmp(data, "CLIP:", 5) == 0) || (len > 4 && memcmp(data, "RAW:", 4) == 0)) {
+  // Direct short packet fallback (for nRF Connect debugging)
+  if ((len > 4 && (memcmp(data, "GBK:", 4) == 0 || memcmp(data, "UNI:", 4) == 0 || memcmp(data, "RAW:", 4) == 0))) {
     bool queued = false;
     xSemaphoreTake(gMutex, portMAX_DELAY);
     if (!gHasJob) {
@@ -619,12 +515,8 @@ static void handleBlePacket(const uint8_t *data, size_t len) {
       queued = true;
     }
     xSemaphoreGive(gMutex);
-    if (queued) {
-      sendTxNotify("ACK:RX:0");
-    } else {
-      gErrorFlashPending = true;
-      sendTxNotify("ERR:BUSY");
-    }
+    if (queued) sendTxNotify("ACK:RX:0");
+    else { gErrorFlashPending = true; sendTxNotify("ERR:BUSY"); }
     return;
   }
 
@@ -672,7 +564,7 @@ void setup() {
     gRxActive = false;
     gRxBuffer.clear();
     xSemaphoreGive(gMutex);
-    Keyboard.releaseAll();
+    releaseAllRaw();
     gLedMode = LED_IDLE;
     BLE.startAdvertising();
   });
@@ -688,12 +580,15 @@ void setup() {
     BLEProperty::Read | BLEProperty::Notify,
     BLEPermission::ReadOpen
   );
-  gTxChr.setValue("READY");
+  gTxChr.setValue("READY:V2");
 
   gRxChr.onWrite([](BLECharacteristic c, const BLEConnInfo &conn) {
     (void)conn;
-    String val = c.getStringValue();
-    handleBlePacket(reinterpret_cast<const uint8_t *>(val.c_str()), val.length());
+    size_t len = 0;
+    const uint8_t *raw = c.getValue(&len);
+    if (raw && len > 0) {
+      handleBlePacket(raw, len);
+    }
   });
 
   st = gServer.start();
@@ -712,7 +607,7 @@ void setup() {
     return;
   }
 
-  Serial.println("Clinical-Workstation-HID ready (BLE + USB-OTG HID).");
+  Serial.println("Clinical-Workstation-HID v2 ready (Pure Alt+Keypad GBK/Unicode USB-HID).");
 }
 
 void loop() {
@@ -736,15 +631,15 @@ void loop() {
   if (hasJob) {
     gLedMode = LED_TYPING;
     bool ok = false;
-    if (payload.size() >= 5 && memcmp(payload.data(), "CLIP:", 5) == 0) {
-      ok = executeClipboardMode(payload.substr(5), cfg);
-    } else if (payload.size() >= 4 && memcmp(payload.data(), "RAW:", 4) == 0) {
-      ok = executeRawMode(payload.substr(4), cfg);
+    if (payload.size() >= 4 && (memcmp(payload.data(), "GBK:", 4) == 0 || memcmp(payload.data(), "RAW:", 4) == 0)) {
+      ok = executeAltNumpadText(payload.substr(4), ENC_GBK, cfg);
+    } else if (payload.size() >= 4 && memcmp(payload.data(), "UNI:", 4) == 0) {
+      ok = executeAltNumpadText(payload.substr(4), ENC_UNICODE, cfg);
     } else {
       ok = false;
     }
 
-    Keyboard.releaseAll();
+    releaseAllRaw();
     gLedMode = gBleConnected ? LED_CONNECTED : LED_IDLE;
 
     if (gAbortRequested) {

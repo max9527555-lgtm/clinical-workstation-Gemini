@@ -1,31 +1,28 @@
-/* Clinical Workstation Web Bluetooth -> ESP32-S3 USB HID Keyboard controller. */
+/* Clinical Workstation Web Bluetooth -> ESP32-S3 Pure Alt+Numpad USB HID Keyboard controller (v2). */
 (function(g){
 'use strict';
 
 const NUS_SERVICE='6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_RX_CHAR='6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_TX_CHAR='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
-const STORAGE_KEY='clinical-hid-config-v1';
+const STORAGE_KEY='clinical-hid-config-v2';
 const MAX_BLE_PACKET=180;
 
 const PRESETS={
- safe:{label:'安全稳妥（默认）',keyMs:30,charMs:40,enterMs:150,winRMs:800,clipMs:1200},
- slow:{label:'极慢老旧机',keyMs:60,charMs:80,enterMs:300,winRMs:1500,clipMs:2400},
- office:{label:'普通办公机',keyMs:20,charMs:25,enterMs:80,winRMs:500,clipMs:800}
+ safe:{label:'安全稳妥（默认）',keyMs:25,charMs:35,enterMs:150},
+ slow:{label:'极慢老旧机（翻倍）',keyMs:50,charMs:70,enterMs:300},
+ fast:{label:'极速现代机',keyMs:15,charMs:20,enterMs:80}
 };
 
 const LIMITS={
- keyMs:[15,80,30],
- charMs:[20,120,40],
- enterMs:[50,400,150],
- winRMs:[400,1500,800],
- clipMs:[600,2500,1200]
+ keyMs:[10,80,25],
+ charMs:[15,120,35],
+ enterMs:[50,400,150]
 };
 
 const enc=new TextEncoder();
 const dec=new TextDecoder();
 
-// Precompute IEEE 802.3 CRC-32 lookup table (matches firmware calcCrc32)
 const CRC_TABLE=(()=>{
  const t=new Uint32Array(256);
  for(let i=0;i<256;i++){
@@ -42,24 +39,25 @@ function crc32Hex(bytes){
  return ((crc^0xFFFFFFFF)>>>0).toString(16).padStart(8,'0');
 }
 
-function bytesToBase64(bytes){
- let bin='';
- for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode(...bytes.subarray(i,i+8192));
- return btoa(bin);
-}
-
 function clamp(v,lo,hi,fb){
  const n=Number(v);
  if(!Number.isFinite(n))return fb;
  return Math.max(lo,Math.min(hi,Math.round(n)));
 }
 
+function detectPreset(c){
+ for(const [id,p] of Object.entries(PRESETS)){
+  if(c.keyMs===p.keyMs&&c.charMs===p.charMs&&c.enterMs===p.enterMs)return id;
+ }
+ return 'custom';
+}
+
 function loadConfig(){
- const base={mode:'clip',preset:'safe',keyMs:30,charMs:40,enterMs:150,winRMs:800,clipMs:1200};
+ const base={mode:'gbk',preset:'safe',keyMs:25,charMs:35,enterMs:150};
  try{
   const saved=JSON.parse(localStorage.getItem(STORAGE_KEY)||'null');
   if(saved&&typeof saved==='object'){
-   base.mode=saved.mode==='raw'?'raw':'clip';
+   base.mode=saved.mode==='uni'?'uni':'gbk';
    for(const k of Object.keys(LIMITS)){
     const [lo,hi,fb]=LIMITS[k];
     base[k]=clamp(saved[k],lo,hi,fb);
@@ -68,13 +66,6 @@ function loadConfig(){
   }
  }catch(e){}
  return base;
-}
-
-function detectPreset(c){
- for(const [id,p] of Object.entries(PRESETS)){
-  if(c.keyMs===p.keyMs&&c.charMs===p.charMs&&c.enterMs===p.enterMs&&c.winRMs===p.winRMs&&c.clipMs===p.clipMs)return id;
- }
- return 'custom';
 }
 
 function saveConfig(){
@@ -140,6 +131,8 @@ function syncUi(){
  if(connectBtn)connectBtn.hidden=isConnected();
  const disconnectBtn=$('hidDisconnectBtn');
  if(disconnectBtn){disconnectBtn.hidden=!isConnected();disconnectBtn.disabled=status==='sending';}
+ const testBtn=$('hidTestBtn');
+ if(testBtn){testBtn.hidden=!isConnected();testBtn.disabled=status==='sending';}
  const abortBtn=$('hidAbortBtn');
  if(abortBtn)abortBtn.hidden=status!=='sending';
  const quickSend=$('hidQuickSend');
@@ -147,10 +140,9 @@ function syncUi(){
  const statusMsg=$('hidStatusMsg');
  if(statusMsg&&lastProgress)statusMsg.textContent=lastProgress;
 
- // Sync mode radios, presets, sliders if dialog exists
- const rClip=$('hidModeClip'),rRaw=$('hidModeRaw');
- if(rClip)rClip.checked=config.mode==='clip';
- if(rRaw)rRaw.checked=config.mode==='raw';
+ const rGbk=$('hidModeGbk'),rUni=$('hidModeUni');
+ if(rGbk)rGbk.checked=config.mode==='gbk';
+ if(rUni)rUni.checked=config.mode==='uni';
  document.querySelectorAll('#hidDialog [data-hid-preset]').forEach(btn=>{
   btn.classList.toggle('active',btn.dataset.hidPreset===config.preset);
  });
@@ -215,7 +207,7 @@ function waitNotification(slot,timeoutMs,label){
 }
 
 async function syncTimingToBoard(){
- const cmd=`CFG:${config.keyMs},${config.charMs},${config.enterMs},${config.winRMs},${config.clipMs}\n`;
+ const cmd=`CFG:${config.keyMs},${config.charMs},${config.enterMs}\n`;
  const ackWait=txChar?waitNotification('ack',3000,'同步速度参数'):null;
  await writeChunk(enc.encode(cmd));
  if(ackWait){try{await ackWait;}catch(e){}}
@@ -248,7 +240,7 @@ async function connect(){
   }catch(e){txChar=null;}
   setStatus('connected','已连接 '+(device.name||'Clinical-Workstation-HID')+'，正在同步延迟参数…');
   await syncTimingToBoard();
-  setStatus('connected','已就绪：点击任意病历或段落旁的“发送到病历电脑”即可上屏。');
+  setStatus('connected','已就绪：可先点「发送测试字」验证当前软件适用 GBK 还是 Unicode 档。');
   notifyToast('病历硬件键盘已连接');
   return true;
  }catch(err){
@@ -281,8 +273,6 @@ async function abortTransfer(){
 }
 
 function slicePayloadPackets(msgId,payloadBytes){
- // Build packets P:<msgId>:<seq>/<total>:<chunk> each strictly <= MAX_BLE_PACKET (180 bytes)
- // Estimate total first (conservative 150B payload per chunk), then refine once if digit count changes
  let estTotal=Math.max(1,Math.ceil(payloadBytes.length/150));
  let chunks=[];
  for(let pass=0;pass<3;pass++){
@@ -309,15 +299,9 @@ function slicePayloadPackets(msgId,payloadBytes){
 }
 
 function estimateTimeoutMs(text){
- if(config.mode==='clip'){
-  const utf8Len=enc.encode(text).length;
-  const segs=Math.max(1,Math.ceil(utf8Len/80));
-  const perSeg=config.winRMs+config.clipMs+config.enterMs+(240*config.keyMs*1.6)+2500;
-  return Math.max(15000,Math.ceil(segs*perSeg));
- }
  const chars=Array.from(text).length;
- const perChar=(config.keyMs*12)+config.charMs+config.enterMs;
- return Math.max(20000,Math.ceil(chars*perChar+8000));
+ const perChar=(config.keyMs*13)+config.charMs+config.enterMs;
+ return Math.max(20000,Math.ceil(chars*perChar+10000));
 }
 
 async function sendText(rawText,sourceLabel){
@@ -337,10 +321,8 @@ async function sendText(rawText,sourceLabel){
   if(progressBar){progressBar.hidden=false;progressBar.value=5;}
   await syncTimingToBoard();
 
-  const utf8Bytes=enc.encode(text);
-  const fullPayload=config.mode==='clip'
-   ? enc.encode('CLIP:'+bytesToBase64(utf8Bytes))
-   : enc.encode('RAW:'+text);
+  const prefix=config.mode==='uni'?'UNI:':'GBK:';
+  const fullPayload=enc.encode(prefix+text);
   const crcHex=crc32Hex(fullPayload);
   const packets=slicePayloadPackets(id,fullPayload);
 
@@ -359,8 +341,8 @@ async function sendText(rawText,sourceLabel){
   if(ackPromise)await ackPromise;
 
   if(progressBar)progressBar.value=92;
-  const modeName=config.mode==='clip'?'剪贴板极速粘贴':'纯键盘逐字输入';
-  setStatus('sending',`校验通过，正在以「${modeName}」向医院电脑输入，请保持病历光标停留在输入框…`);
+  const modeName=config.mode==='uni'?'Unicode 内码':'GBK 内码';
+  setStatus('sending',`校验通过，正在以「纯硬件 ${modeName}」逐字输入，请保持病历光标停留在输入框…`);
   notifyToast((sourceLabel?'正在发送「'+sourceLabel+'」':'正在发送到病历电脑')+'，请勿移动电脑光标');
 
   if(donePromise){
@@ -398,36 +380,36 @@ function buildDialog(){
   +'</div>'
   +(!isSupported()?'<p class="flag hid-compat-note">当前浏览器不支持 Web Bluetooth。请在 Windows 10/11 或安卓端使用 Chrome / Edge，并通过 HTTPS 或本机服务（localhost）打开；苹果 iOS Safari 暂不支持原生网页蓝牙。</p>':'')
   +'<section class="hid-section">'
-  +'<h3>蓝牙连接与状态</h3>'
+  +'<h3>蓝牙连接与一键测试</h3>'
   +'<p id="hidDeviceName" class="source-note">未配对设备（目标：Clinical-Workstation-HID）</p>'
   +'<div class="actions">'
   +'<button type="button" class="primary" id="hidConnectBtn">连接病历键盘</button>'
+  +'<button type="button" class="outline" id="hidTestBtn" hidden>发送测试字（中文测试ABC123）</button>'
   +'<button type="button" class="outline" id="hidDisconnectBtn" hidden>断开连接</button>'
   +'<button type="button" class="outline hid-danger" id="hidAbortBtn" hidden>停止传输</button>'
   +'</div>'
   +'<progress id="hidProgress" max="100" value="0" hidden></progress>'
-  +'<p id="hidStatusMsg" class="source-note" role="status" aria-live="polite">左侧原生 USB-OTG 口插医院电脑，右侧 CH340 口仅用于烧录/调试。</p>'
+  +'<p id="hidStatusMsg" class="source-note" role="status" aria-live="polite">左侧原生 USB-OTG 口插医院电脑，右侧 CH340 口仅用于烧录。全程零 PowerShell、零弹窗，通杀 Win7 / Win10 / Win11。</p>'
   +'</section>'
   +'<section class="hid-section">'
-  +'<h3>输入模式切换</h3>'
+  +'<h3>纯硬件 Alt+小键盘内码模式（彻底绕过中文输入法）</h3>'
   +'<div class="hid-modes">'
-  +'<label class="hid-mode-card"><input type="radio" name="hidMode" id="hidModeClip" value="clip"><div><strong>模式 1（默认推荐）：剪贴板整段极速粘贴</strong><small>适用于允许 Win+R 的 Windows 电脑，自动分段防运行框截断，彻底免疫乱码，整段上屏。</small></div></label>'
-  +'<label class="hid-mode-card"><input type="radio" name="hidMode" id="hidModeRaw" value="raw"><div><strong>模式 2（严苛内网兜底）：纯键盘逐字输入</strong><small>适用于组策略禁用 Win+R / PowerShell 的医院内网电脑，内置完整 GBK 内码与小键盘 Alt 输出，自动开启 NumLock。</small></div></label>'
+  +'<label class="hid-mode-card"><input type="radio" name="hidMode" id="hidModeGbk" value="gbk"><div><strong>GBK 内码档（默认 · 医院老 HIS / Win7 / Win10 / 浏览器）</strong><small>汉字走 Alt+GBK 十进制，英文与标点走 Alt+ASCII 十进制，完全不按 Shift，不触发搜狗/微软拼音乱码。</small></div></label>'
+  +'<label class="hid-mode-card"><input type="radio" name="hidMode" id="hidModeUni" value="uni"><div><strong>Unicode 内码档（Win11 新记事本 / Word / WPS / 微信）</strong><small>汉字走 Alt+Unicode 十进制，若目标软件在 GBK 档打出韩文或异体符号，切到此档即可正常。</small></div></label>'
   +'</div>'
+  +'<p class="source-note">小技巧：把电脑光标点进目标输入框，点上方「发送测试字」，3 秒即可确认该软件应选 GBK 还是 Unicode 档。</p>'
   +'</section>'
   +'<section class="hid-section">'
   +'<h3>老旧 HIS/EMR 保守防丢字速度控制</h3>'
   +'<div class="hid-presets">'
   +'<button type="button" class="outline" data-hid-preset="safe">安全稳妥（默认）</button>'
-  +'<button type="button" class="outline" data-hid-preset="slow">极慢老旧机（延迟翻倍）</button>'
-  +'<button type="button" class="outline" data-hid-preset="office">普通办公机</button>'
+  +'<button type="button" class="outline" data-hid-preset="slow">极慢老旧机（翻倍）</button>'
+  +'<button type="button" class="outline" data-hid-preset="fast">极速现代机</button>'
   +'</div>'
   +'<div class="hid-sliders">'
-  +sliderRow('keyMs','单次按键按下与弹起间隔',15,80,5)
-  +sliderRow('charMs','单个字符/汉字上屏后等待',20,120,5)
+  +sliderRow('keyMs','单次按键按下与弹起间隔',10,80,5)
+  +sliderRow('charMs','单个字符/汉字上屏后等待',15,120,5)
   +sliderRow('enterMs','换行符（Enter）额外停顿',50,400,10)
-  +sliderRow('winRMs','Win+R 弹出运行框等待',400,1500,50)
-  +sliderRow('clipMs','PowerShell 写剪贴板等待',600,2500,50)
   +'</div>'
   +'<p class="source-note">参数自动保存在本机浏览器，每次发送数据前自动同步下发给开发板动态生效。</p>'
   +'</section>'
@@ -447,13 +429,14 @@ function buildDialog(){
  $('hidConnectBtn').onclick=connect;
  $('hidDisconnectBtn').onclick=disconnect;
  $('hidAbortBtn').onclick=abortTransfer;
- $('hidModeClip').onchange=()=>{config.mode='clip';saveConfig();syncUi();};
- $('hidModeRaw').onchange=()=>{config.mode='raw';saveConfig();syncUi();};
+ $('hidTestBtn').onclick=()=>sendText('中文测试ABC123，。','测试字');
+ $('hidModeGbk').onchange=()=>{config.mode='gbk';saveConfig();syncUi();};
+ $('hidModeUni').onchange=()=>{config.mode='uni';saveConfig();syncUi();};
  d.querySelectorAll('[data-hid-preset]').forEach(btn=>{
   btn.onclick=()=>{
    const p=PRESETS[btn.dataset.hidPreset];
    if(!p)return;
-   Object.assign(config,{keyMs:p.keyMs,charMs:p.charMs,enterMs:p.enterMs,winRMs:p.winRMs,clipMs:p.clipMs,preset:btn.dataset.hidPreset});
+   Object.assign(config,{keyMs:p.keyMs,charMs:p.charMs,enterMs:p.enterMs,preset:btn.dataset.hidPreset});
    saveConfig();
    syncUi();
    if(isConnected()&&status!=='sending')syncTimingToBoard().catch(()=>{});
