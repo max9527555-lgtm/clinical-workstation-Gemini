@@ -1,20 +1,26 @@
-; Windows 7 USB CDC driver INF for ESP32-S3 Clinical Workstation HID Composite Device
-; Uses Microsoft built-in usbser.sys (only needed on Windows 7 if Device Manager shows yellow exclamation; Win10/11 are 100% driverless)
+; Windows 7 USB CDC driver INF for ESP32-S3 Clinical Workstation 3-in-1 Composite Device
+; Uses Microsoft built-in usbser.sys (only needed on Windows 7 if Device Manager shows exclamation; Win10/11 are 100% driverless)
 [Version]
 Signature="$Windows NT$"
 Class=Ports
 ClassGuid={4D36E978-E325-11CE-BFC1-08002BE10318}
 Provider=%MANUFACTURER%
-DriverVer=12/08/2026,1.0.0.0
+DriverVer=12/08/2026,1.1.0.0
 
 [Manufacturer]
 %MANUFACTURER%=DeviceList,NTx86,NTamd64
 
 [DeviceList.NTx86]
+%DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1003&MI_00
+%DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1003&MI_01
+%DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1003&MI_02
 %DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1001&MI_00
 %DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1001
 
 [DeviceList.NTamd64]
+%DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1003&MI_00
+%DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1003&MI_01
+%DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1003&MI_02
 %DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1001&MI_00
 %DESCRIPTION%=DriverInstall,USB\VID_303A&PID_1001
 

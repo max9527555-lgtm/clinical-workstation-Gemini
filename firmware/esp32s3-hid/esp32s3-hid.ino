@@ -1,30 +1,25 @@
 /*
- * Clinical Workstation ESP32-S3-N16R8 v3: USB Composite (USB-CDC + USB-HID Keyboard)
+ * Clinical Workstation ESP32-S3-N16R8 v4: 3-in-1 USB Composite Device
+ *   1. USB-MSC (Read-Only 64KB FAT12 Virtual U-Disk): Plug into any Win7/10/11 PC and open
+ *      the built-in "病历键盘助手.exe" directly from the popped-up drive — no U-disk or internet needed!
+ *   2. USB-CDC Serial: High-speed UTF-8 bridge to "病历键盘助手.exe" for Mode 1 (0.1s instant paste,
+ *      100% compatible with Microsoft Pinyin, Sogou IME, WeChat IME, Win11 Notepad, Word, Chrome, HIS).
+ *   3. USB-HID Keyboard: Pure raw 8-byte Alt+GBK Keypad fallback for Mode 2 (locked-down PCs banning .exe).
  *
- * Dual Transport Architecture:
- *   1. AUTO: (Recommended) -> Sends UTF-8 payload over native USB-CDC Serial to
- *      single-file companion "病历键盘助手.exe" (~16KB, zero-install, Win7/10/11).
- *      Works 100% under Microsoft Pinyin, Sogou IME, WeChat IME, Win11 Notepad, Word,
- *      WeChat, Chrome/Edge, and HIS/EMR in ~0.1s with zero garbled chars.
- *   2. GBK: / UNI: (Driverless Fallback) -> Pure raw 8-byte USB HID Alt+Keypad reports
- *      (zero PC software required; switch PC to US English keyboard for GBK Alt codes).
- *
- * Hardware:
- *   - Target: ESP32-S3-N16R8 (Dual Type-C board)
- *   - Right USB (CH340 UART0): Flashing / Debug (also mirrors helper bridge as Win7 fallback)
- *   - Left USB (Native USB-OTG): Composite USB-CDC Serial + USB-HID Keyboard
- *   - Onboard RGB LED: GPIO 48 (WS2812)
+ * Only Mode 1 (AUTO:) and Mode 2 (GBK:) are exposed, keeping operation simple and rock-solid.
  */
 
 #include <Arduino.h>
 #include <BLE.h>
 #include <USB.h>
 #include <USBCDC.h>
+#include <USBMSC.h>
 #include <USBHIDKeyboard.h>
 #include <mbedtls/base64.h>
 #include <math.h>
 #include <string>
 #include "gbk_table.h"
+#include "msc_disk.h"
 
 static constexpr uint8_t RGB_LED_PIN = 48;
 static constexpr size_t MAX_PAYLOAD_BYTES = 65536;
@@ -63,11 +58,6 @@ enum LedMode : uint8_t {
   LED_TYPING = 2
 };
 
-enum InputEncoding : uint8_t {
-  ENC_GBK = 0,
-  ENC_UNICODE = 1
-};
-
 enum JobResult : uint8_t {
   JOB_OK = 0,
   JOB_ABORTED = 1,
@@ -76,6 +66,7 @@ enum JobResult : uint8_t {
 };
 
 static USBCDC USBSerial;
+static USBMSC MSC;
 static USBHIDKeyboard Keyboard;
 static BLEServer gServer;
 static BLECharacteristic gRxChr;
@@ -89,7 +80,6 @@ static volatile bool gAbortRequested = false;
 static volatile LedMode gLedMode = LED_IDLE;
 static volatile bool gErrorFlashPending = false;
 
-// Helper ACK state (updated by pollHostSerial on loop task)
 static volatile uint32_t gHelperOkId = 0xFFFFFFFFu;
 static volatile uint32_t gHelperErrId = 0xFFFFFFFFu;
 static String gUsbLineBuf;
@@ -108,6 +98,38 @@ static std::string gRxBuffer;
 static bool gHasJob = false;
 static uint32_t gJobMsgId = 0;
 static std::string gJobPayload;
+
+// ---- Read-Only Virtual USB Flash Drive (USBMSC) Callbacks ----
+
+static int32_t onMscRead(uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize) {
+  uint64_t pos = static_cast<uint64_t>(lba) * MSC_DISK_SECTOR_SIZE + offset;
+  uint64_t totalDisk = static_cast<uint64_t>(MSC_DISK_SECTOR_COUNT) * MSC_DISK_SECTOR_SIZE;
+  if (pos >= totalDisk || buffer == nullptr || bufsize == 0) return 0;
+  if (pos + bufsize > totalDisk) {
+    bufsize = static_cast<uint32_t>(totalDisk - pos);
+  }
+  uint8_t *dst = static_cast<uint8_t *>(buffer);
+  if (pos >= MSC_DISK_STORED_BYTES) {
+    memset(dst, 0, bufsize);
+  } else if (pos + bufsize <= MSC_DISK_STORED_BYTES) {
+    memcpy(dst, MSC_DISK_IMAGE + pos, bufsize);
+  } else {
+    uint32_t first = static_cast<uint32_t>(MSC_DISK_STORED_BYTES - pos);
+    memcpy(dst, MSC_DISK_IMAGE + pos, first);
+    memset(dst + first, 0, bufsize - first);
+  }
+  return static_cast<int32_t>(bufsize);
+}
+
+static int32_t onMscWrite(uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_t bufsize) {
+  (void)lba; (void)offset; (void)buffer; (void)bufsize;
+  return 0; // Hardware write-protected virtual U-disk (immune to PC viruses & sudden unplug)
+}
+
+static bool onMscStartStop(uint8_t power_condition, bool start, bool load_eject) {
+  (void)power_condition; (void)start; (void)load_eject;
+  return true;
+}
 
 // ---- Helpers ----
 
@@ -193,11 +215,11 @@ static void updateStatusLed() {
   }
 }
 
-// ---- Host Serial Bridge (USB-CDC + UART0 CH340) ----
+// ---- Mode 1: Host Serial Bridge (USB-CDC + UART0 CH340) ----
 
 static void processHostLine(Stream &port, const String &line) {
   if (line == "PING") {
-    port.print("PONG:CLINICAL-HID-V3\n");
+    port.print("PONG:CLINICAL-HID-V4\n");
     return;
   }
   if (line.startsWith("HELPER_OK:")) {
@@ -250,7 +272,7 @@ static void writeLineToPort(Stream &port, const std::string &line) {
     port.write(ptr, chunk);
     ptr += chunk;
     rem -= chunk;
-    delay(1);
+    if (rem > 0) delay(1);
   }
 }
 
@@ -268,7 +290,6 @@ static JobResult executeHelperBridgeMode(uint32_t msgId, const std::string &utf8
   gHelperOkId = 0xFFFFFFFFu;
   gHelperErrId = 0xFFFFFFFFu;
 
-  // Send over native USB-CDC (left port) AND UART0 CH340 (right port fallback for Win7)
   if (USBSerial) {
     writeLineToPort(USBSerial, line);
     USBSerial.flush();
@@ -276,7 +297,6 @@ static JobResult executeHelperBridgeMode(uint32_t msgId, const std::string &utf8
   writeLineToPort(Serial, line);
   Serial.flush();
 
-  // Wait up to 3500ms for companion helper ACK
   uint32_t start = millis();
   while (millis() - start < 3500) {
     if (gAbortRequested) return JOB_ABORTED;
@@ -284,12 +304,12 @@ static JobResult executeHelperBridgeMode(uint32_t msgId, const std::string &utf8
     updateStatusLed();
     if (gHelperOkId == msgId) return JOB_OK;
     if (gHelperErrId == msgId) return JOB_ERR;
-    delay(10);
+    delay(8);
   }
   return JOB_NO_HELPER;
 }
 
-// ---- Low-Level Raw USB HID Keyboard Fallback ----
+// ---- Mode 2: Pure Raw USB HID Alt+GBK Keypad Fallback ----
 
 static void sendRawReport(uint8_t modifiers, uint8_t keycode) {
   KeyReport rep;
@@ -379,7 +399,7 @@ static size_t utf8CharLen(uint8_t lead) {
   return 1;
 }
 
-static JobResult executeAltNumpadText(const std::string &utf8, InputEncoding encMode, const TimingConfig &cfg) {
+static JobResult executeGbkAltNumpadMode(const std::string &utf8, const TimingConfig &cfg) {
   if (!ensureNumLockOn(cfg)) return JOB_ABORTED;
   releaseAllRaw();
   if (!smartDelay(cfg.keyMs)) return JOB_ABORTED;
@@ -427,9 +447,9 @@ static JobResult executeAltNumpadText(const std::string &utf8, InputEncoding enc
     i += clen;
 
     if (cp >= 0x0080u && cp <= 0xFFFFu) {
-      uint32_t codeToSend = (encMode == ENC_UNICODE) ? cp : lookupUnicodeToGbk(static_cast<uint16_t>(cp));
-      if (codeToSend != 0) {
-        if (!typeAltNumpadDecimal(codeToSend, cfg)) return JOB_ABORTED;
+      uint32_t gbk = lookupUnicodeToGbk(static_cast<uint16_t>(cp));
+      if (gbk != 0) {
+        if (!typeAltNumpadDecimal(gbk, cfg)) return JOB_ABORTED;
       }
     }
   }
@@ -550,15 +570,8 @@ static void handleBlePacket(const uint8_t *data, size_t len) {
     return;
   }
 
-  if (len > 5 && memcmp(data, "AUTO:", 5) == 0) {
-    bool queued = false;
-    xSemaphoreTake(gMutex, portMAX_DELAY);
-    if (!gHasJob) { gJobMsgId = 0; gJobPayload.assign(reinterpret_cast<const char *>(data), len); gHasJob = true; gAbortRequested = false; queued = true; }
-    xSemaphoreGive(gMutex);
-    sendTxNotify(queued ? "ACK:RX:0" : "ERR:BUSY");
-    return;
-  }
-  if (len > 4 && (memcmp(data, "GBK:", 4) == 0 || memcmp(data, "UNI:", 4) == 0 || memcmp(data, "RAW:", 4) == 0)) {
+  if ((len > 5 && memcmp(data, "AUTO:", 5) == 0) ||
+      (len > 4 && (memcmp(data, "GBK:", 4) == 0 || memcmp(data, "RAW:", 4) == 0))) {
     bool queued = false;
     xSemaphoreTake(gMutex, portMAX_DELAY);
     if (!gHasJob) { gJobMsgId = 0; gJobPayload.assign(reinterpret_cast<const char *>(data), len); gHasJob = true; gAbortRequested = false; queued = true; }
@@ -578,19 +591,31 @@ void setup() {
   gMutex = xSemaphoreCreateMutex();
   setRgb(0, 0, 12);
 
-  // Initialize USB-OTG Composite Device: USB-CDC Serial + USB-HID Keyboard
+  // 3-in-1 USB Composite Device: Read-Only U-Disk (MSC) + USB-CDC Serial + USB-HID Keyboard
+  USB.PID(0x1003);
+  USB.productName("Clinical Workstation HID");
+  USB.manufacturerName("ClinicalWorkstation");
+
   USBSerial.enableReboot(false);
-  USBSerial.setRxBufferSize(1024);
+  USBSerial.setRxBufferSize(4096);
   USBSerial.begin();
+
+  MSC.vendorID("Clinical");
+  MSC.productID("HID Helper Disk");
+  MSC.productRevision("1.0");
+  MSC.onStartStop(onMscStartStop);
+  MSC.onRead(onMscRead);
+  MSC.onWrite(onMscWrite);
+  MSC.mediaPresent(true);
+  MSC.isWritable(false);
+  MSC.begin(MSC_DISK_SECTOR_COUNT, MSC_DISK_SECTOR_SIZE);
 
   Keyboard.onEvent(ARDUINO_USB_HID_KEYBOARD_LED_EVENT, onKeyboardLedEvent);
   Keyboard.begin();
 
-  USB.productName("Clinical Workstation HID");
-  USB.manufacturerName("ClinicalWorkstation");
   USB.begin();
 
-  // Initialize BLE Server
+  // BLE Server
   BTStatus st = BLE.begin("Clinical-Workstation-HID");
   if (!st) {
     Serial.printf("BLE.begin failed: %s\n", st.toString());
@@ -622,7 +647,7 @@ void setup() {
   BLEService svc = gServer.createService(NUS_SERVICE_UUID);
   gRxChr = svc.createCharacteristic(NUS_RX_CHAR_UUID, BLEProperty::Write | BLEProperty::WriteNR, BLEPermission::WriteOpen);
   gTxChr = svc.createCharacteristic(NUS_TX_CHAR_UUID, BLEProperty::Read | BLEProperty::Notify, BLEPermission::ReadOpen);
-  gTxChr.setValue("READY:V3");
+  gTxChr.setValue("READY:V4");
 
   gRxChr.onWrite([](BLECharacteristic c, const BLEConnInfo &conn) {
     (void)conn;
@@ -636,7 +661,7 @@ void setup() {
   adv.addServiceUUID(NUS_SERVICE_UUID);
   if (!adv.start()) { flashErrorLed(); return; }
 
-  Serial.println("Clinical-Workstation-HID v3 ready (Composite USB-CDC + USB-HID).");
+  Serial.println("Clinical-Workstation-HID v4 ready (3-in-1 USB-MSC + USB-CDC + USB-HID).");
 }
 
 void loop() {
@@ -664,9 +689,7 @@ void loop() {
     if (payload.size() >= 5 && memcmp(payload.data(), "AUTO:", 5) == 0) {
       res = executeHelperBridgeMode(msgId, payload.substr(5));
     } else if (payload.size() >= 4 && (memcmp(payload.data(), "GBK:", 4) == 0 || memcmp(payload.data(), "RAW:", 4) == 0)) {
-      res = executeAltNumpadText(payload.substr(4), ENC_GBK, cfg);
-    } else if (payload.size() >= 4 && memcmp(payload.data(), "UNI:", 4) == 0) {
-      res = executeAltNumpadText(payload.substr(4), ENC_UNICODE, cfg);
+      res = executeGbkAltNumpadMode(payload.substr(4), cfg);
     }
 
     releaseAllRaw();
